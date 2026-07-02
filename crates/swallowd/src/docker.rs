@@ -69,6 +69,7 @@ impl DockerEngine {
             t: tag.to_string(),
             rm: true,
             forcerm: true,
+            networkmode: "host".to_string(),
             ..Default::default()
         };
 
