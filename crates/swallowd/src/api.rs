@@ -10,7 +10,7 @@ use crate::config::Config;
 use crate::deploy::{DeployResult, Deployer};
 use crate::docker::{DockerEngine, StatsSnapshot};
 use crate::error::{ApiError, ApiResult};
-use crate::models::{App, Build, Instance};
+use crate::models::{App, AppPort, Build, Instance};
 
 /// Shared application state handed to every request handler.
 #[derive(Clone)]
@@ -43,6 +43,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/apps", get(list_apps).post(create_app))
         .route("/api/apps/{id}", get(get_app).delete(delete_app))
         .route("/api/apps/{id}/settings", post(update_app_settings))
+        .route("/api/apps/{id}/ports", get(list_app_ports))
+        .route("/api/apps/{id}/ports/{port}/domain", post(update_port_domain))
         .route("/api/apps/{id}/deploy", post(deploy_app))
         .route("/api/apps/{id}/builds", get(list_builds))
         .route("/api/builds/{id}/rollback", post(rollback_build))
@@ -134,8 +136,11 @@ async fn create_app(
     if body.repo_url.trim().is_empty() {
         return Err(ApiError::BadRequest("repo_url is required".into()));
     }
-    if body.domain.trim().is_empty() {
-        return Err(ApiError::BadRequest("domain is required".into()));
+    let domain = validate_subdomain(&body.domain)?;
+    if AppPort::domain_taken(&state.db, &domain, -1, -1).await? {
+        return Err(ApiError::BadRequest(format!(
+            "domain '{domain}' is already in use"
+        )));
     }
     let (data_dir, mount_path) =
         validate_data_mount(body.data_dir.as_deref(), body.mount_path.as_deref())?;
@@ -146,7 +151,7 @@ async fn create_app(
         body.name.trim(),
         body.repo_url.trim(),
         body.default_branch.trim(),
-        body.domain.trim(),
+        &domain,
         data_dir.as_deref(),
         mount_path.as_deref(),
     )
@@ -209,6 +214,105 @@ pub(crate) fn validate_data_mount(
     Ok((Some(host.to_string()), target.map(str::to_string)))
 }
 
+async fn list_app_ports(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Vec<AppPort>>> {
+    App::get(&state.db, id).await?;
+    Ok(Json(AppPort::list_for_app(&state.db, id).await?))
+}
+
+#[derive(Deserialize)]
+struct UpdatePortDomain {
+    domain: String,
+}
+
+async fn update_port_domain(
+    State(state): State<AppState>,
+    Path((id, port)): Path<(i64, i64)>,
+    Json(body): Json<UpdatePortDomain>,
+) -> ApiResult<Json<AppPort>> {
+    let row = set_port_domain(&state, id, port, &body.domain).await?;
+    Ok(Json(row))
+}
+
+/// Validate a subdomain label: lowercase it and require a DNS-label shape
+/// (letters/digits/hyphens, no leading/trailing hyphen, at most 63 chars).
+pub(crate) fn validate_subdomain(domain: &str) -> Result<String, ApiError> {
+    let label = domain.trim().to_ascii_lowercase();
+    let valid = !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    if !valid {
+        return Err(ApiError::BadRequest(format!(
+            "'{domain}' is not a valid subdomain label (use letters, digits and hyphens)"
+        )));
+    }
+    if label == "samoswallow" {
+        return Err(ApiError::BadRequest(
+            "'samoswallow' is reserved for the control plane".into(),
+        ));
+    }
+    Ok(label)
+}
+
+/// Change the domain label of one container port of an app and re-point its
+/// Caddy route right away (no redeploy needed). When the primary port is
+/// renamed the app's own `domain` is updated too, so they stay in sync.
+/// Shared by the JSON API and the web UI.
+pub(crate) async fn set_port_domain(
+    state: &AppState,
+    app_id: i64,
+    container_port: i64,
+    domain: &str,
+) -> Result<AppPort, ApiError> {
+    App::get(&state.db, app_id).await?;
+    let row = AppPort::get(&state.db, app_id, container_port)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+
+    let label = validate_subdomain(domain)?;
+    if AppPort::domain_taken(&state.db, &label, app_id, container_port).await? {
+        return Err(ApiError::BadRequest(format!(
+            "domain '{label}' is already in use"
+        )));
+    }
+
+    AppPort::set_domain(&state.db, app_id, container_port, &label).await?;
+    if row.idx == 0 {
+        App::set_domain(&state.db, app_id, &label).await?;
+    }
+
+    // Re-point the live route: same route id, new host match. Best-effort —
+    // the next deploy/reconcile applies it anyway.
+    let primary_port = AppPort::list_for_app(&state.db, app_id)
+        .await?
+        .first()
+        .map(|r| r.container_port)
+        .unwrap_or(container_port);
+    let mut upstreams = Vec::new();
+    if let Ok(instances) = Instance::list_running_for_app(&state.db, app_id).await {
+        for inst in instances {
+            if let Some(hp) = inst.port_map(primary_port).get(&container_port) {
+                upstreams.push(format!("127.0.0.1:{hp}"));
+            }
+        }
+    }
+    if !upstreams.is_empty() {
+        let host = format!("{label}.{}", state.config.base_domain);
+        let _ = state
+            .caddy
+            .sync_app_port_route(app_id, container_port, &host, &upstreams)
+            .await;
+    }
+
+    AppPort::get(&state.db, app_id, container_port)
+        .await?
+        .ok_or(ApiError::NotFound)
+}
+
 /// Validate a user-supplied external port: must be in 1..=65535, or `None` to
 /// clear. Returns the normalized value to store.
 pub(crate) fn validate_external_port(port: Option<i64>) -> Result<Option<i64>, ApiError> {
@@ -222,12 +326,17 @@ pub(crate) fn validate_external_port(port: Option<i64>) -> Result<Option<i64>, A
 }
 
 async fn delete_app(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult<StatusCode> {
-    // Stop any running instances and drop the Caddy route before deleting.
+    // Stop any running instances and drop the Caddy routes before deleting.
     if let Ok(instances) = Instance::list_running_for_app(&state.db, id).await {
         for inst in instances {
             if let Some(cid) = &inst.container_id {
                 let _ = state.docker.stop_and_remove(cid).await;
             }
+        }
+    }
+    if let Ok(ports) = AppPort::list_for_app(&state.db, id).await {
+        for p in ports {
+            let _ = state.caddy.remove_app_port_route(id, p.container_port).await;
         }
     }
     let _ = state.caddy.remove_app_route(id).await;
@@ -368,6 +477,19 @@ mod tests {
         assert!(validate_external_port(Some(0)).is_err());
         assert!(validate_external_port(Some(65536)).is_err());
         assert!(validate_external_port(Some(-1)).is_err());
+    }
+
+    #[test]
+    fn subdomain_validation() {
+        assert_eq!(validate_subdomain("My-App").unwrap(), "my-app");
+        assert_eq!(validate_subdomain("  demo3000 ").unwrap(), "demo3000");
+        assert!(validate_subdomain("").is_err());
+        assert!(validate_subdomain("-bad").is_err());
+        assert!(validate_subdomain("bad-").is_err());
+        assert!(validate_subdomain("has.dot").is_err());
+        assert!(validate_subdomain("under_score").is_err());
+        assert!(validate_subdomain("samoswallow").is_err());
+        assert!(validate_subdomain(&"a".repeat(64)).is_err());
     }
 
     #[test]

@@ -33,8 +33,16 @@ impl CaddyClient {
             .unwrap_or(false)
     }
 
+    /// Legacy single-route id, kept so routes created before multi-port
+    /// support can still be found and cleaned up.
     fn route_id(app_id: i64) -> String {
         format!("swallow-route-{app_id}")
+    }
+
+    /// Route id for one container port of an app — each port gets its own
+    /// host match and thus its own route.
+    fn port_route_id(app_id: i64, container_port: i64) -> String {
+        format!("swallow-route-{app_id}-{container_port}")
     }
 
     /// Caddy `@id` for samoswallow's own control-plane (web UI / API) route.
@@ -102,11 +110,39 @@ impl CaddyClient {
         Ok(())
     }
 
-    /// Create or replace the route for an app: `host` -> reverse_proxy to the
-    /// given upstream `host:port` dials.
+    /// Create or replace the route for an app (legacy single-port form):
+    /// `host` -> reverse_proxy to the given upstream `host:port` dials.
     pub async fn sync_app_route(&self, app_id: i64, host: &str, upstreams: &[String]) -> Result<()> {
         self.upsert_route(&Self::route_id(app_id), host, upstreams)
             .await
+    }
+
+    /// Create or replace the route for one container port of an app:
+    /// `host` -> reverse_proxy to the given upstream `host:port` dials.
+    pub async fn sync_app_port_route(
+        &self,
+        app_id: i64,
+        container_port: i64,
+        host: &str,
+        upstreams: &[String],
+    ) -> Result<()> {
+        self.upsert_route(&Self::port_route_id(app_id, container_port), host, upstreams)
+            .await
+    }
+
+    /// Remove the route of one container port (used when a port disappears
+    /// from the manifest). Best-effort.
+    pub async fn remove_app_port_route(&self, app_id: i64, container_port: i64) -> Result<()> {
+        let _ = self
+            .http
+            .delete(format!(
+                "{}/id/{}",
+                self.admin_url,
+                Self::port_route_id(app_id, container_port)
+            ))
+            .send()
+            .await;
+        Ok(())
     }
 
     /// Route samoswallow's own web UI / API: `host` -> reverse_proxy to the

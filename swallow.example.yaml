@@ -8,6 +8,10 @@ domain: my-app               # served at my-app.<base-domain>
 ports:
   - container: 3000          # port your app listens on inside the container
                              # (the host port is assigned automatically)
+  # More ports are allowed; each extra port gets its own subdomain,
+  # `<domain><port>` by default (here: my-app9090.<base-domain>). The name can
+  # be changed later in the web UI or via the API.
+  # - container: 9090
 
 env:
   NODE_ENV: production       # plain env vars; put secrets in the web UI instead

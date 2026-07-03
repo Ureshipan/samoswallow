@@ -7,9 +7,9 @@ use tracing::{info, warn};
 
 use crate::caddy::CaddyClient;
 use crate::config::Config;
-use crate::docker::{ContainerStatus, DockerEngine};
+use crate::docker::{ContainerStatus, DockerEngine, PortMap};
 use crate::manifest::Manifest;
-use crate::models::{set_app_manifest, App, Build, Instance};
+use crate::models::{set_app_manifest, App, AppPort, Build, Instance};
 
 /// Everything the deploy pipeline needs to do its job.
 #[derive(Clone)]
@@ -126,18 +126,40 @@ impl Deployer {
         build_id: i64,
         image_tag: &str,
     ) -> Result<(i64, String, u16)> {
+        // Sync the per-port domain rows with the manifest: new ports get a
+        // default domain, ports dropped from the manifest lose their route.
+        let ports = manifest.container_ports();
+        let (port_rows, removed) = AppPort::sync_with_manifest(&self.db, app, &ports)
+            .await
+            .context("syncing app ports")?;
+        for port in removed {
+            let _ = self.caddy.remove_app_port_route(app.id, port).await;
+        }
+
         // A fixed external port can only be held by one container at a time, so
         // the old instance must be retired before the new one can bind it (this
         // costs a short downtime window). A random localhost port lets the new
         // instance start alongside the old one (blue-green) and retire it after.
+        // The external port (if any) applies to the primary (first) port only;
+        // extra ports always get a random localhost port.
         let external = app.external_port.is_some();
-        let host_port = match app.external_port {
-            Some(p) => {
-                self.retire_old_instances(app.id, -1).await;
-                u16::try_from(p).map_err(|_| anyhow::anyhow!("external_port {p} out of range"))?
-            }
-            None => pick_free_port().context("allocating host port")?,
-        };
+        if external {
+            self.retire_old_instances(app.id, -1).await;
+        }
+        let mut mappings = Vec::with_capacity(ports.len());
+        for (i, &cport) in ports.iter().enumerate() {
+            let host = match app.external_port.filter(|_| i == 0) {
+                Some(p) => u16::try_from(p)
+                    .map_err(|_| anyhow::anyhow!("external_port {p} out of range"))?,
+                None => pick_free_port().context("allocating host port")?,
+            };
+            mappings.push(PortMap {
+                container: cport,
+                host,
+                external: i == 0 && external,
+            });
+        }
+        let host_port = mappings[0].host;
 
         let container_name = format!(
             "sw-{}-{}",
@@ -150,27 +172,45 @@ impl Deployer {
                 image_tag,
                 &container_name,
                 manifest,
-                host_port,
-                external,
+                &mappings,
                 app.data_mount(),
             )
             .await
             .context("running container")?;
+        let port_json: std::collections::BTreeMap<i64, i64> = mappings
+            .iter()
+            .map(|m| (m.container as i64, m.host as i64))
+            .collect();
         let instance_id = Instance::create(
             &self.db,
             app.id,
             build_id,
             &running.container_id,
-            running.host_port as i64,
+            host_port as i64,
+            &serde_json::to_string(&port_json)?,
         )
         .await?;
-        info!(app = %app.name, instance_id, host_port, external, "instance started");
+        info!(app = %app.name, instance_id, host_port, external, ports = ports.len(), "instance started");
 
-        // Point Caddy at the new instance (best-effort in dev).
-        let host = format!("{}.{}", app.domain, self.config.base_domain);
-        let upstream = format!("127.0.0.1:{host_port}");
-        if let Err(e) = self.caddy.sync_app_route(app.id, &host, &[upstream]).await {
-            warn!(app = %app.name, error = %e, "could not update Caddy route (is Caddy running?)");
+        // Point Caddy at the new instance, one route per port (best-effort in
+        // dev). The pre-multi-port route id is retired so it can't shadow the
+        // per-port routes.
+        let _ = self.caddy.remove_app_route(app.id).await;
+        let mut primary_host = format!("{}.{}", app.domain, self.config.base_domain);
+        for row in &port_rows {
+            let Some(&hp) = port_json.get(&row.container_port) else { continue };
+            let host = format!("{}.{}", row.domain, self.config.base_domain);
+            if row.idx == 0 {
+                primary_host = host.clone();
+            }
+            let upstream = format!("127.0.0.1:{hp}");
+            if let Err(e) = self
+                .caddy
+                .sync_app_port_route(app.id, row.container_port, &host, &[upstream])
+                .await
+            {
+                warn!(app = %app.name, port = row.container_port, error = %e, "could not update Caddy route (is Caddy running?)");
+            }
         }
 
         // For a random port, the new instance is already serving — retire the
@@ -178,7 +218,7 @@ impl Deployer {
         if !external {
             self.retire_old_instances(app.id, instance_id).await;
         }
-        Ok((instance_id, host, host_port))
+        Ok((instance_id, primary_host, host_port))
     }
 
     /// Reconcile persisted state with reality at startup.
@@ -197,42 +237,76 @@ impl Deployer {
                 .await
                 .context("listing running instances")?;
 
-            let mut live_ports = Vec::new();
+            // Apps deployed before multi-port support have no `app_ports` rows
+            // yet — seed them from the cached manifest so their domains can be
+            // edited right away instead of only after the next deploy.
+            let mut port_rows = AppPort::list_for_app(&self.db, app.id).await?;
+            if port_rows.is_empty() {
+                if let Some(m) = app.manifest.as_deref().and_then(|raw| Manifest::parse(raw).ok()) {
+                    port_rows = AppPort::sync_with_manifest(&self.db, &app, &m.container_ports())
+                        .await?
+                        .0;
+                }
+            }
+            let primary_port = port_rows.first().map(|r| r.container_port).unwrap_or(0);
+
+            let mut upstreams_by_port: std::collections::BTreeMap<i64, Vec<String>> =
+                std::collections::BTreeMap::new();
             for inst in instances {
                 let Some(cid) = inst.container_id.clone() else {
                     let _ = Instance::set_status(&self.db, inst.id, "stopped").await;
                     continue;
                 };
                 match self.docker.ensure_running(&cid).await {
-                    Ok(ContainerStatus::Running) => {
-                        if let Some(p) = inst.host_port {
-                            live_ports.push(p);
-                        }
-                    }
+                    Ok(ContainerStatus::Running) => {}
                     Ok(ContainerStatus::Started) => {
                         info!(app = %app.name, instance = inst.id, "restarted instance after reboot");
-                        if let Some(p) = inst.host_port {
-                            live_ports.push(p);
-                        }
                     }
                     Ok(ContainerStatus::Missing) => {
                         warn!(app = %app.name, instance = inst.id, "container gone, marking instance stopped");
                         let _ = Instance::set_status(&self.db, inst.id, "stopped").await;
+                        continue;
                     }
                     Err(e) => {
                         warn!(app = %app.name, instance = inst.id, error = %e, "could not reconcile instance");
+                        continue;
                     }
+                }
+                for (cport, hport) in inst.port_map(primary_port) {
+                    upstreams_by_port
+                        .entry(cport)
+                        .or_default()
+                        .push(format!("127.0.0.1:{hport}"));
                 }
             }
 
-            if live_ports.is_empty() {
+            if upstreams_by_port.is_empty() {
                 continue;
             }
-            let host = format!("{}.{}", app.domain, self.config.base_domain);
-            let upstreams: Vec<String> =
-                live_ports.iter().map(|p| format!("127.0.0.1:{p}")).collect();
-            if let Err(e) = self.caddy.sync_app_route(app.id, &host, &upstreams).await {
-                warn!(app = %app.name, error = %e, "could not re-apply Caddy route on startup");
+            if port_rows.is_empty() {
+                // No manifest cached — fall back to the legacy single route so
+                // the app stays reachable at its primary domain.
+                let host = format!("{}.{}", app.domain, self.config.base_domain);
+                let upstreams: Vec<String> =
+                    upstreams_by_port.into_values().flatten().collect();
+                if let Err(e) = self.caddy.sync_app_route(app.id, &host, &upstreams).await {
+                    warn!(app = %app.name, error = %e, "could not re-apply Caddy route on startup");
+                }
+                continue;
+            }
+            let _ = self.caddy.remove_app_route(app.id).await;
+            for row in &port_rows {
+                let Some(upstreams) = upstreams_by_port.get(&row.container_port) else {
+                    continue;
+                };
+                let host = format!("{}.{}", row.domain, self.config.base_domain);
+                if let Err(e) = self
+                    .caddy
+                    .sync_app_port_route(app.id, row.container_port, &host, upstreams)
+                    .await
+                {
+                    warn!(app = %app.name, port = row.container_port, error = %e, "could not re-apply Caddy route on startup");
+                }
             }
         }
         Ok(())

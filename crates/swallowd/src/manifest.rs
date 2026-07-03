@@ -104,9 +104,15 @@ impl Manifest {
         Ok(())
     }
 
-    /// The port the app listens on inside the container (first declared port).
-    pub fn primary_port(&self) -> u16 {
-        self.ports.first().map(|p| p.container).unwrap_or(80)
+    /// All declared container ports in manifest order, duplicates removed.
+    /// The first one is the app's primary port.
+    pub fn container_ports(&self) -> Vec<u16> {
+        let mut seen = std::collections::HashSet::new();
+        self.ports
+            .iter()
+            .map(|p| p.container)
+            .filter(|p| seen.insert(*p))
+            .collect()
     }
 }
 
@@ -134,7 +140,7 @@ scale:
 "#;
         let m = Manifest::parse(yaml).unwrap();
         assert_eq!(m.name, "my-app");
-        assert_eq!(m.primary_port(), 3000);
+        assert_eq!(m.container_ports(), vec![3000]);
         assert_eq!(m.scale.default_instances, 2);
         assert_eq!(m.env.get("NODE_ENV").unwrap(), "production");
     }
@@ -150,6 +156,20 @@ ports:
         let m = Manifest::parse(yaml).unwrap();
         assert_eq!(m.dockerfile, "./Dockerfile");
         assert_eq!(m.scale.default_instances, 1);
+    }
+
+    #[test]
+    fn collects_ports_in_order_without_duplicates() {
+        let yaml = r#"
+name: multi
+domain: multi
+ports:
+  - container: 3000
+  - container: 9090
+  - container: 3000
+"#;
+        let m = Manifest::parse(yaml).unwrap();
+        assert_eq!(m.container_ports(), vec![3000, 9090]);
     }
 
     #[test]

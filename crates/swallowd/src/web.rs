@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 use crate::api::AppState;
 use crate::error::{ApiError, ApiResult};
-use crate::models::{App, Build, Instance, Metric};
+use crate::models::{App, AppPort, Build, Instance, Metric};
 
 /// Server-rendered web UI. Shares `AppState` with the JSON API.
 pub fn router(state: AppState) -> Router {
@@ -17,6 +17,7 @@ pub fn router(state: AppState) -> Router {
         .route("/apps/{id}", get(app_detail))
         .route("/apps/{id}/deploy", post(deploy_app))
         .route("/apps/{id}/settings", post(update_app_settings))
+        .route("/apps/{id}/ports/{port}/domain", post(update_port_domain))
         .route("/apps/{id}/delete", post(delete_app))
         .route("/instances/{id}/restart", post(restart_instance))
         .route("/instances/{id}/stop", post(stop_instance))
@@ -213,9 +214,14 @@ async fn create_app(
     } else {
         form.default_branch.trim()
     };
-    if form.name.trim().is_empty() || form.repo_url.trim().is_empty() || form.domain.trim().is_empty()
-    {
+    if form.name.trim().is_empty() || form.repo_url.trim().is_empty() {
         return Err(ApiError::BadRequest("all fields are required".into()));
+    }
+    let domain = crate::api::validate_subdomain(&form.domain)?;
+    if AppPort::domain_taken(&state.db, &domain, -1, -1).await? {
+        return Err(ApiError::BadRequest(format!(
+            "domain '{domain}' is already in use"
+        )));
     }
     let (data_dir, mount_path) =
         crate::api::validate_data_mount(Some(&form.data_dir), Some(&form.mount_path))?;
@@ -225,7 +231,7 @@ async fn create_app(
         form.name.trim(),
         form.repo_url.trim(),
         branch,
-        form.domain.trim(),
+        &domain,
         data_dir.as_deref(),
         mount_path.as_deref(),
     )
@@ -239,6 +245,7 @@ async fn app_detail(State(state): State<AppState>, Path(id): Path<i64>) -> ApiRe
     let app = App::get(&state.db, id).await?;
     let builds = Build::list(&state.db, id).await?;
     let instances = Instance::list_for_app(&state.db, id).await?;
+    let ports = AppPort::list_for_app(&state.db, id).await?;
     let base = state.config.base_domain.clone();
 
     // Best-effort live stats + recorded history for running instances.
@@ -275,9 +282,21 @@ async fn app_detail(State(state): State<AppState>, Path(id): Path<i64>) -> ApiRe
                             span class="muted" { "нет запущенных инстансов" }
                         }
                     }
-                    div class="muted" style="margin-top:4px; font-size:12px" {
-                        "Публичный адрес: " code { (app.domain) "." (base) }
-                        " (работает, когда поднят Caddy и домен указывает на сервер)"
+                    @if ports.len() > 1 {
+                        div class="muted" style="margin-top:4px; font-size:12px" {
+                            "Публичные адреса (Caddy):"
+                            @for p in &ports {
+                                div style="margin-top:2px" {
+                                    code { (p.domain) "." (base) }
+                                    " → порт " code { (p.container_port) }
+                                }
+                            }
+                        }
+                    } @else {
+                        div class="muted" style="margin-top:4px; font-size:12px" {
+                            "Публичный адрес: " code { (app.domain) "." (base) }
+                            " (работает, когда поднят Caddy и домен указывает на сервер)"
+                        }
                     }
                     @if let Some(port) = app.external_port {
                         div class="muted" style="margin-top:4px; font-size:12px" {
@@ -317,6 +336,41 @@ async fn app_detail(State(state): State<AppState>, Path(id): Path<i64>) -> ApiRe
                 }
             }
 
+            @if !ports.is_empty() {
+                div class="card" {
+                    h2 { "Порты и домены" }
+                    p class="muted" {
+                        "Каждый порт из " code { "swallow.yaml" } " получает свой поддомен. "
+                        "Первый порт по умолчанию использует домен приложения, остальные — "
+                        code { "<домен><порт>" } ". Имя можно изменить — правка переживает редеплои."
+                    }
+                    table {
+                        thead { tr { th { "Порт" } th { "Поддомен" } th { "Адрес" } th { "" } } }
+                        tbody {
+                            @for p in &ports {
+                                tr {
+                                    td class="mono" {
+                                        (p.container_port)
+                                        @if p.idx == 0 { " " span class="badge" { "основной" } }
+                                    }
+                                    td {
+                                        form class="inline" method="post"
+                                            action={ "/apps/" (app.id) "/ports/" (p.container_port) "/domain" }
+                                            style="display:flex; gap:6px; align-items:center" {
+                                            input type="text" name="domain" value=(p.domain)
+                                                style="max-width:200px";
+                                            button type="submit" { "Сохранить" }
+                                        }
+                                    }
+                                    td class="mono muted" { (p.domain) "." (base) }
+                                    td {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             div class="card" {
                 h2 { "Настройки" }
                 form method="post" action={ "/apps/" (app.id) "/settings" } {
@@ -326,7 +380,7 @@ async fn app_detail(State(state): State<AppState>, Path(id): Path<i64>) -> ApiRe
                         value=(app.external_port.map(|p| p.to_string()).unwrap_or_default())
                         style="max-width:160px";
                     p class="muted" style="margin-top:8px" {
-                        "Если задан, инстансы публикуются напрямую на "
+                        "Если задан, основной (первый) порт инстанса публикуется напрямую на "
                         code { "0.0.0.0:<порт>" }
                         " и доступны снаружи (помимо поддомена Caddy). "
                         "При деплое старый инстанс гасится до запуска нового — короткий простой. "
@@ -505,12 +559,32 @@ async fn update_app_settings(
     Ok(Redirect::to(&format!("/apps/{id}")))
 }
 
+#[derive(Deserialize)]
+struct PortDomainForm {
+    #[serde(default)]
+    domain: String,
+}
+
+async fn update_port_domain(
+    State(state): State<AppState>,
+    Path((id, port)): Path<(i64, i64)>,
+    Form(form): Form<PortDomainForm>,
+) -> ApiResult<Redirect> {
+    crate::api::set_port_domain(&state, id, port, &form.domain).await?;
+    Ok(Redirect::to(&format!("/apps/{id}")))
+}
+
 async fn delete_app(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult<Redirect> {
     if let Ok(instances) = Instance::list_running_for_app(&state.db, id).await {
         for inst in instances {
             if let Some(cid) = &inst.container_id {
                 let _ = state.docker.stop_and_remove(cid).await;
             }
+        }
+    }
+    if let Ok(ports) = AppPort::list_for_app(&state.db, id).await {
+        for p in ports {
+            let _ = state.caddy.remove_app_port_route(id, p.container_port).await;
         }
     }
     let _ = state.caddy.remove_app_route(id).await;

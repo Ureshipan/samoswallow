@@ -22,7 +22,16 @@ pub struct DockerEngine {
 /// Result of running a container.
 pub struct RunningContainer {
     pub container_id: String,
-    pub host_port: u16,
+}
+
+/// One published port of a container: which container port to expose on which
+/// host port, and whether it is reachable from outside the host.
+pub struct PortMap {
+    pub container: u16,
+    pub host: u16,
+    /// `true` => bind to `0.0.0.0` (direct external access); `false` => bind
+    /// to `127.0.0.1` so only Caddy (running locally) can reach it.
+    pub external: bool,
 }
 
 /// Outcome of reconciling an existing container against Docker on startup.
@@ -87,36 +96,30 @@ impl DockerEngine {
         Ok(log)
     }
 
-    /// Create and start a container for the given image, publishing the app's
-    /// primary port on `host_port`.
-    ///
-    /// When `external` is true the port is bound to `0.0.0.0` so the service is
-    /// reachable directly from outside the host; otherwise it is bound to
-    /// `127.0.0.1` and only Caddy (running locally) can reach it.
+    /// Create and start a container for the given image, publishing every
+    /// declared container port on its assigned host port (see [`PortMap`]).
     pub async fn run_container(
         &self,
         image: &str,
         name: &str,
         manifest: &Manifest,
-        host_port: u16,
-        external: bool,
+        ports: &[PortMap],
         data_mount: Option<(String, String)>,
     ) -> Result<RunningContainer> {
-        let container_port = manifest.primary_port();
-        let port_key = format!("{container_port}/tcp");
-
         let mut exposed = HashMap::new();
-        exposed.insert(port_key.clone(), HashMap::new());
-
-        let host_ip = if external { "0.0.0.0" } else { "127.0.0.1" };
         let mut bindings = HashMap::new();
-        bindings.insert(
-            port_key,
-            Some(vec![PortBinding {
-                host_ip: Some(host_ip.to_string()),
-                host_port: Some(host_port.to_string()),
-            }]),
-        );
+        for p in ports {
+            let port_key = format!("{}/tcp", p.container);
+            exposed.insert(port_key.clone(), HashMap::new());
+            let host_ip = if p.external { "0.0.0.0" } else { "127.0.0.1" };
+            bindings.insert(
+                port_key,
+                Some(vec![PortBinding {
+                    host_ip: Some(host_ip.to_string()),
+                    host_port: Some(p.host.to_string()),
+                }]),
+            );
+        }
 
         let env: Vec<String> = manifest
             .env
@@ -189,7 +192,6 @@ impl DockerEngine {
 
         Ok(RunningContainer {
             container_id: created.id,
-            host_port,
         })
     }
 

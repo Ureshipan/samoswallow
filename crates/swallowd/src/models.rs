@@ -102,12 +102,27 @@ impl App {
     }
 
     pub async fn delete(db: &SqlitePool, id: i64) -> sqlx::Result<bool> {
+        sqlx::query("DELETE FROM app_ports WHERE app_id = ?")
+            .bind(id)
+            .execute(db)
+            .await?;
         let affected = sqlx::query("DELETE FROM apps WHERE id = ?")
             .bind(id)
             .execute(db)
             .await?
             .rows_affected();
         Ok(affected > 0)
+    }
+
+    /// Change the app's primary domain label (kept in sync with the primary
+    /// port's row in `app_ports`).
+    pub async fn set_domain(db: &SqlitePool, id: i64, domain: &str) -> sqlx::Result<()> {
+        sqlx::query("UPDATE apps SET domain = ? WHERE id = ?")
+            .bind(domain)
+            .bind(id)
+            .execute(db)
+            .await?;
+        Ok(())
     }
 
     /// Set (or clear, with `None`) the fixed external port for an app.
@@ -151,6 +166,146 @@ impl App {
             .filter(|s| !s.is_empty())
             .unwrap_or("/data");
         Some((host.to_string(), target.to_string()))
+    }
+}
+
+/// A routable container port of an app with its own third-level domain.
+///
+/// The set of rows mirrors the `ports` list of the app's manifest and is
+/// synced on every deploy; the `domain` label is user-editable and edits
+/// survive redeploys.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct AppPort {
+    pub app_id: i64,
+    pub container_port: i64,
+    pub domain: String,
+    /// Position in the manifest's `ports` list (0 = primary port).
+    pub idx: i64,
+}
+
+impl AppPort {
+    /// All routable ports of an app in manifest order (primary first).
+    pub async fn list_for_app(db: &SqlitePool, app_id: i64) -> sqlx::Result<Vec<AppPort>> {
+        sqlx::query_as::<_, AppPort>(
+            "SELECT app_id, container_port, domain, idx \
+             FROM app_ports WHERE app_id = ? ORDER BY idx, container_port",
+        )
+        .bind(app_id)
+        .fetch_all(db)
+        .await
+    }
+
+    pub async fn get(
+        db: &SqlitePool,
+        app_id: i64,
+        container_port: i64,
+    ) -> sqlx::Result<Option<AppPort>> {
+        sqlx::query_as::<_, AppPort>(
+            "SELECT app_id, container_port, domain, idx \
+             FROM app_ports WHERE app_id = ? AND container_port = ?",
+        )
+        .bind(app_id)
+        .bind(container_port)
+        .fetch_optional(db)
+        .await
+    }
+
+    /// Bring the `app_ports` rows in line with the manifest's port list.
+    ///
+    /// New ports get a default domain (the app's own domain for the first
+    /// port, `<domain><port>` for the rest); existing rows keep their —
+    /// possibly user-edited — domain. Returns the resulting rows in manifest
+    /// order plus the container ports that were dropped from the manifest (so
+    /// the caller can retire their Caddy routes).
+    pub async fn sync_with_manifest(
+        db: &SqlitePool,
+        app: &App,
+        ports: &[u16],
+    ) -> sqlx::Result<(Vec<AppPort>, Vec<i64>)> {
+        let existing = Self::list_for_app(db, app.id).await?;
+
+        for (i, &port) in ports.iter().enumerate() {
+            let port = port as i64;
+            if existing.iter().any(|p| p.container_port == port) {
+                sqlx::query("UPDATE app_ports SET idx = ? WHERE app_id = ? AND container_port = ?")
+                    .bind(i as i64)
+                    .bind(app.id)
+                    .bind(port)
+                    .execute(db)
+                    .await?;
+            } else {
+                let domain = if i == 0 {
+                    app.domain.clone()
+                } else {
+                    format!("{}{}", app.domain, port)
+                };
+                sqlx::query(
+                    "INSERT INTO app_ports (app_id, container_port, domain, idx) \
+                     VALUES (?, ?, ?, ?)",
+                )
+                .bind(app.id)
+                .bind(port)
+                .bind(&domain)
+                .bind(i as i64)
+                .execute(db)
+                .await?;
+            }
+        }
+
+        let mut removed = Vec::new();
+        for old in &existing {
+            if !ports.iter().any(|&p| p as i64 == old.container_port) {
+                sqlx::query("DELETE FROM app_ports WHERE app_id = ? AND container_port = ?")
+                    .bind(app.id)
+                    .bind(old.container_port)
+                    .execute(db)
+                    .await?;
+                removed.push(old.container_port);
+            }
+        }
+
+        Ok((Self::list_for_app(db, app.id).await?, removed))
+    }
+
+    pub async fn set_domain(
+        db: &SqlitePool,
+        app_id: i64,
+        container_port: i64,
+        domain: &str,
+    ) -> sqlx::Result<()> {
+        sqlx::query("UPDATE app_ports SET domain = ? WHERE app_id = ? AND container_port = ?")
+            .bind(domain)
+            .bind(app_id)
+            .bind(container_port)
+            .execute(db)
+            .await?;
+        Ok(())
+    }
+
+    /// Whether `domain` is already taken by another app or another port
+    /// (checks both `app_ports` and the apps' primary domains).
+    pub async fn domain_taken(
+        db: &SqlitePool,
+        domain: &str,
+        app_id: i64,
+        container_port: i64,
+    ) -> sqlx::Result<bool> {
+        let in_ports: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM app_ports \
+             WHERE domain = ? AND NOT (app_id = ? AND container_port = ?)",
+        )
+        .bind(domain)
+        .bind(app_id)
+        .bind(container_port)
+        .fetch_one(db)
+        .await?;
+        let in_apps: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM apps WHERE domain = ? AND id != ?")
+                .bind(domain)
+                .bind(app_id)
+                .fetch_one(db)
+                .await?;
+        Ok(in_ports > 0 || in_apps > 0)
     }
 }
 
@@ -236,7 +391,12 @@ pub struct Instance {
     pub app_id: i64,
     pub build_id: i64,
     pub container_id: Option<String>,
+    /// Host port of the primary container port (kept for direct links and for
+    /// rows created before multi-port support).
     pub host_port: Option<i64>,
+    /// JSON object mapping container port -> published host port for every
+    /// port, e.g. `{"3000":49152,"9090":49153}`. `None` on pre-multi-port rows.
+    pub host_ports: Option<String>,
     pub status: String,
     pub created_at: String,
 }
@@ -248,23 +408,41 @@ impl Instance {
         build_id: i64,
         container_id: &str,
         host_port: i64,
+        host_ports: &str,
     ) -> sqlx::Result<i64> {
         Ok(sqlx::query(
-            "INSERT INTO instances (app_id, build_id, container_id, host_port, status) \
-             VALUES (?, ?, ?, ?, 'running')",
+            "INSERT INTO instances (app_id, build_id, container_id, host_port, host_ports, status) \
+             VALUES (?, ?, ?, ?, ?, 'running')",
         )
         .bind(app_id)
         .bind(build_id)
         .bind(container_id)
         .bind(host_port)
+        .bind(host_ports)
         .execute(db)
         .await?
         .last_insert_rowid())
     }
 
+    /// The container port -> host port map of this instance. Falls back to
+    /// mapping `fallback_container_port` to the legacy single `host_port` for
+    /// rows created before multi-port support.
+    pub fn port_map(&self, fallback_container_port: i64) -> std::collections::BTreeMap<i64, i64> {
+        if let Some(raw) = &self.host_ports {
+            if let Ok(map) =
+                serde_json::from_str::<std::collections::BTreeMap<i64, i64>>(raw)
+            {
+                return map;
+            }
+        }
+        self.host_port
+            .map(|hp| [(fallback_container_port, hp)].into())
+            .unwrap_or_default()
+    }
+
     pub async fn list_for_app(db: &SqlitePool, app_id: i64) -> sqlx::Result<Vec<Instance>> {
         sqlx::query_as::<_, Instance>(
-            "SELECT id, app_id, build_id, container_id, host_port, status, created_at \
+            "SELECT id, app_id, build_id, container_id, host_port, host_ports, status, created_at \
              FROM instances WHERE app_id=? ORDER BY created_at DESC, id DESC",
         )
         .bind(app_id)
@@ -274,7 +452,7 @@ impl Instance {
 
     pub async fn list_running_for_app(db: &SqlitePool, app_id: i64) -> sqlx::Result<Vec<Instance>> {
         sqlx::query_as::<_, Instance>(
-            "SELECT id, app_id, build_id, container_id, host_port, status, created_at \
+            "SELECT id, app_id, build_id, container_id, host_port, host_ports, status, created_at \
              FROM instances WHERE app_id=? AND status='running' ORDER BY created_at DESC, id DESC",
         )
         .bind(app_id)
@@ -285,7 +463,7 @@ impl Instance {
     /// All running instances across every app (used by the metrics sampler).
     pub async fn list_all_running(db: &SqlitePool) -> sqlx::Result<Vec<Instance>> {
         sqlx::query_as::<_, Instance>(
-            "SELECT id, app_id, build_id, container_id, host_port, status, created_at \
+            "SELECT id, app_id, build_id, container_id, host_port, host_ports, status, created_at \
              FROM instances WHERE status='running'",
         )
         .fetch_all(db)
@@ -309,7 +487,7 @@ impl Instance {
 
     pub async fn get(db: &SqlitePool, id: i64) -> sqlx::Result<Instance> {
         sqlx::query_as::<_, Instance>(
-            "SELECT id, app_id, build_id, container_id, host_port, status, created_at \
+            "SELECT id, app_id, build_id, container_id, host_port, host_ports, status, created_at \
              FROM instances WHERE id=?",
         )
         .bind(id)
