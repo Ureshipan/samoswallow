@@ -80,6 +80,32 @@ const CADDY_BADGE_JS: &str = r#"
 })();
 "#;
 
+/// While a build is running, tails its log from the builds API into the
+/// `#build-log` <pre> and reloads the page once the build settles.
+const BUILD_LOG_JS: &str = r#"
+(function () {
+  const el = document.getElementById('build-log');
+  if (!el || el.dataset.status !== 'building') return;
+  const appId = el.dataset.app;
+  const buildId = Number(el.dataset.build);
+  async function tick() {
+    try {
+      const r = await fetch('/api/apps/' + appId + '/builds');
+      const builds = await r.json();
+      const b = builds.find(function (x) { return x.id === buildId; });
+      if (!b) return;
+      if (b.logs && b.logs !== el.textContent) {
+        el.textContent = b.logs;
+        el.scrollTop = el.scrollHeight;
+      }
+      if (b.status !== 'building') location.reload();
+    } catch (e) { /* daemon busy — retry on the next tick */ }
+  }
+  tick();
+  setInterval(tick, 2000);
+})();
+"#;
+
 fn layout(title: &str, body: Markup) -> Markup {
     html! {
         (DOCTYPE)
@@ -506,9 +532,17 @@ async fn app_detail(State(state): State<AppState>, Path(id): Path<i64>) -> ApiRe
                         }
                     }
                     @if let Some(last) = builds.first() {
-                        @if let Some(log) = &last.logs {
-                            h2 style="margin-top:18px" { "Лог последней сборки" }
-                            pre { (log) }
+                        @let building = last.status == "building";
+                        @if building || last.logs.is_some() {
+                            h2 style="margin-top:18px" {
+                                @if building { "Лог сборки #" (last.id) " — идёт…" }
+                                @else { "Лог последней сборки" }
+                            }
+                            pre id="build-log" data-app=(app.id) data-build=(last.id)
+                                data-status=(last.status) {
+                                (last.logs.clone().unwrap_or_else(|| "(ждём вывода сборки…)".to_string()))
+                            }
+                            @if building { script { (maud::PreEscaped(BUILD_LOG_JS)) } }
                         }
                     }
                 }
@@ -519,12 +553,22 @@ async fn app_detail(State(state): State<AppState>, Path(id): Path<i64>) -> ApiRe
     ))
 }
 
+/// Kick off a deploy in the background and return to the app page right away —
+/// progress and errors are followed there via the live build log.
 async fn deploy_app(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
-    let deployer = state.deployer();
-    match deployer.deploy(id).await {
-        Ok(_) => Redirect::to(&format!("/apps/{id}")).into_response(),
-        Err(e) => ApiError::Internal(e).into_response(),
+    if let Err(e) = App::get(&state.db, id).await {
+        return ApiError::from(e).into_response();
     }
+    let deployer = state.deployer();
+    tokio::spawn(async move {
+        if let Err(e) = deployer.deploy(id).await {
+            tracing::warn!(app_id = id, error = %format!("{e:#}"), "background deploy failed");
+        }
+    });
+    // Give the background task a beat to create the Build row so the page we
+    // redirect to already shows the running build and starts tailing its log.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    Redirect::to(&format!("/apps/{id}")).into_response()
 }
 
 #[derive(Deserialize)]

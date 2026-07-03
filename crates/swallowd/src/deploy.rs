@@ -29,18 +29,60 @@ pub struct DeployResult {
     pub host_port: u16,
 }
 
+/// Hard cap on one docker build. Keeps a wedged build from staying
+/// `building` forever now that deploys run in the background.
+const BUILD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
 impl Deployer {
     /// Full deploy: clone -> read manifest -> build image -> run instance ->
     /// route via Caddy -> retire old instances.
+    ///
+    /// The Build row is created before anything else and every step appends to
+    /// its log, so the whole pipeline (clone, manifest, build, run) is visible
+    /// in the UI while it happens — including failures.
     pub async fn deploy(&self, app_id: i64) -> Result<DeployResult> {
         let app = App::get(&self.db, app_id)
             .await
             .context("loading app")?;
+        let build_id = Build::create(&self.db, app_id, "").await?;
+        match self.deploy_inner(&app, build_id).await {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                let msg = format!("\n==> ОШИБКА: {e:#}\n");
+                // Don't demote a build whose image was actually produced —
+                // only post-build steps (run/route) failed then.
+                let status = Build::get(&self.db, build_id)
+                    .await
+                    .map(|b| b.status)
+                    .unwrap_or_default();
+                if status == "success" {
+                    let _ = Build::append_log(&self.db, build_id, &msg).await;
+                } else {
+                    let _ = Build::mark_failed(&self.db, build_id, &msg).await;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    async fn deploy_inner(&self, app: &App, build_id: i64) -> Result<DeployResult> {
+        let mut log = String::new();
 
         // 1. Clone the repo at the configured branch.
-        let work_dir = self.config.state_dir.join("repos").join(app_id.to_string());
-        clone_repo(&app, &work_dir).await?;
+        let work_dir = self.config.state_dir.join("repos").join(app.id.to_string());
+        log.push_str(&format!(
+            "==> git clone {} (ветка {})\n",
+            app.repo_url, app.default_branch
+        ));
+        Build::set_logs(&self.db, build_id, &log).await?;
+        let clone_out = clone_repo(app, &work_dir).await?;
+        if !clone_out.trim().is_empty() {
+            log.push_str(clone_out.trim_end());
+            log.push('\n');
+        }
         let commit_sha = git_head_sha(&work_dir).await?;
+        Build::set_commit(&self.db, build_id, &commit_sha).await?;
+        log.push_str(&format!("==> commit {commit_sha}\n"));
         info!(app = %app.name, %commit_sha, "cloned repo");
 
         // 2. Read & validate the manifest.
@@ -48,31 +90,72 @@ impl Deployer {
             .await
             .context("reading swallow.yaml from repo")?;
         let manifest = Manifest::parse(&manifest_raw).context("parsing swallow.yaml")?;
-        set_app_manifest(&self.db, app_id, &manifest_raw).await?;
+        set_app_manifest(&self.db, app.id, &manifest_raw).await?;
 
-        // 3. Build the image, recording a Build row.
-        let build_id = Build::create(&self.db, app_id, &commit_sha).await?;
-        let image_tag = format!("samoswallow/{}:{}", app.name, &commit_sha[..short_len(&commit_sha)]);
-
-        let build_log = match self
-            .docker
-            .build_image(&work_dir, &manifest.dockerfile, &image_tag)
+        // Register the manifest's ports right away — before the (possibly
+        // long) build — so the "ports & domains" section shows up and the
+        // subdomains can be renamed without waiting for the build to finish.
+        let (_, removed) = AppPort::sync_with_manifest(&self.db, app, &manifest.container_ports())
             .await
-        {
-            Ok(log) => {
-                Build::mark_success(&self.db, build_id, &image_tag, &log).await?;
-                log
+            .context("syncing app ports")?;
+        for port in removed {
+            let _ = self.caddy.remove_app_port_route(app.id, port).await;
+        }
+
+        // 3. Build the image, streaming the log into the Build row as it
+        // happens so the UI can follow along.
+        let image_tag = format!("samoswallow/{}:{}", app.name, &commit_sha[..short_len(&commit_sha)]);
+        log.push_str(&format!("==> docker build → {image_tag}\n"));
+        Build::set_logs(&self.db, build_id, &log).await?;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let db = self.db.clone();
+        let mut buf = log;
+        let writer = tokio::spawn(async move {
+            let mut dirty = false;
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(750));
+            loop {
+                tokio::select! {
+                    chunk = rx.recv() => match chunk {
+                        Some(c) => { buf.push_str(&c); dirty = true; }
+                        None => break,
+                    },
+                    _ = tick.tick() => if dirty {
+                        let _ = Build::set_logs(&db, build_id, &buf).await;
+                        dirty = false;
+                    },
+                }
             }
-            Err(e) => {
-                Build::mark_failed(&self.db, build_id, &e.to_string()).await?;
-                return Err(e).context("building image");
+            if dirty {
+                let _ = Build::set_logs(&db, build_id, &buf).await;
             }
-        };
+            buf
+        });
+
+        let build_res = tokio::time::timeout(
+            BUILD_TIMEOUT,
+            self.docker
+                .build_image(&work_dir, &manifest.dockerfile, &image_tag, tx),
+        )
+        .await;
+        // The sender is gone by now (finished or dropped), so the writer has
+        // flushed everything and hands the full log back.
+        let build_log = writer.await.unwrap_or_default();
+        match build_res {
+            Ok(Ok(())) => {
+                Build::mark_success(&self.db, build_id, &image_tag, &build_log).await?;
+            }
+            Ok(Err(e)) => return Err(e).context("building image"),
+            Err(_) => anyhow::bail!(
+                "build timed out after {} minutes",
+                BUILD_TIMEOUT.as_secs() / 60
+            ),
+        }
         info!(app = %app.name, %image_tag, "image built ({} bytes of log)", build_log.len());
 
         // 4-6. Run a new instance, route it, retire old ones.
         let (instance_id, host, host_port) = self
-            .run_and_route(&app, &manifest, build_id, &image_tag)
+            .run_and_route(app, &manifest, build_id, &image_tag)
             .await?;
 
         Ok(DeployResult {
@@ -332,7 +415,8 @@ impl Deployer {
     }
 }
 
-async fn clone_repo(app: &App, work_dir: &Path) -> Result<()> {
+/// Clone the app's repo, returning git's combined output for the build log.
+async fn clone_repo(app: &App, work_dir: &Path) -> Result<String> {
     if work_dir.exists() {
         tokio::fs::remove_dir_all(work_dir)
             .await
@@ -342,7 +426,10 @@ async fn clone_repo(app: &App, work_dir: &Path) -> Result<()> {
         tokio::fs::create_dir_all(parent).await.ok();
     }
 
-    let status = tokio::process::Command::new("git")
+    let out = tokio::process::Command::new("git")
+        // A private/typo'd URL must fail immediately, not sit waiting for
+        // credentials on the daemon's terminal (looked like an endless build).
+        .env("GIT_TERMINAL_PROMPT", "0")
         .args([
             "clone",
             "--depth",
@@ -352,11 +439,18 @@ async fn clone_repo(app: &App, work_dir: &Path) -> Result<()> {
             &app.repo_url,
         ])
         .arg(work_dir)
-        .status()
+        .output()
         .await
         .context("spawning git clone")?;
-    anyhow::ensure!(status.success(), "git clone failed for {}", app.repo_url);
-    Ok(())
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    anyhow::ensure!(
+        out.status.success(),
+        "git clone failed for {}:\n{}",
+        app.repo_url,
+        text.trim()
+    );
+    Ok(text)
 }
 
 async fn git_head_sha(work_dir: &Path) -> Result<String> {

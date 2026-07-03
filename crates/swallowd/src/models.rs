@@ -352,14 +352,48 @@ impl Build {
         Ok(())
     }
 
-    pub async fn mark_failed(db: &SqlitePool, id: i64, logs: &str) -> sqlx::Result<()> {
+    /// Mark the build failed, appending `error` to whatever log has been
+    /// streamed so far (the partial log is worth keeping for diagnosis).
+    pub async fn mark_failed(db: &SqlitePool, id: i64, error: &str) -> sqlx::Result<()> {
         sqlx::query(
-            "UPDATE builds SET status='failed', logs=?, finished_at=datetime('now') WHERE id=?",
+            "UPDATE builds SET status='failed', logs=COALESCE(logs,'') || ?, \
+             finished_at=datetime('now') WHERE id=?",
         )
-        .bind(logs)
+        .bind(error)
         .bind(id)
         .execute(db)
         .await?;
+        Ok(())
+    }
+
+    /// Replace the build's log wholesale. Called periodically while the build
+    /// streams so the UI can show progress before the build finishes.
+    pub async fn set_logs(db: &SqlitePool, id: i64, logs: &str) -> sqlx::Result<()> {
+        sqlx::query("UPDATE builds SET logs=? WHERE id=?")
+            .bind(logs)
+            .bind(id)
+            .execute(db)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn append_log(db: &SqlitePool, id: i64, chunk: &str) -> sqlx::Result<()> {
+        sqlx::query("UPDATE builds SET logs=COALESCE(logs,'') || ? WHERE id=?")
+            .bind(chunk)
+            .bind(id)
+            .execute(db)
+            .await?;
+        Ok(())
+    }
+
+    /// Fill in the commit sha once the clone has resolved it (the row is
+    /// created before cloning so early failures are visible in the UI).
+    pub async fn set_commit(db: &SqlitePool, id: i64, commit_sha: &str) -> sqlx::Result<()> {
+        sqlx::query("UPDATE builds SET commit_sha=? WHERE id=?")
+            .bind(commit_sha)
+            .bind(id)
+            .execute(db)
+            .await?;
         Ok(())
     }
 

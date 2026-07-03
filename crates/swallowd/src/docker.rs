@@ -61,14 +61,22 @@ impl DockerEngine {
 
     /// Build an image from a local build context directory.
     ///
-    /// Returns the concatenated build log. `tag` is the resulting image tag.
+    /// Every log chunk is sent to `progress` as it arrives so the caller can
+    /// persist/show it live. `tag` is the resulting image tag.
     pub async fn build_image(
         &self,
         context_dir: &Path,
         dockerfile: &str,
         tag: &str,
-    ) -> Result<String> {
+        progress: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> Result<()> {
         let tar = tar_directory(context_dir).context("creating build context tarball")?;
+        // Uploading the context produces no build output, so announce it —
+        // on a fat repo this phase alone can look like a hang.
+        let _ = progress.send(format!(
+            "==> контекст сборки: {:.1} МБ, загружаем в Docker…\n",
+            tar.len() as f64 / (1024.0 * 1024.0)
+        ));
 
         // Dockerfile path inside the tar must be relative; strip a leading "./".
         let dockerfile = dockerfile.trim_start_matches("./");
@@ -83,17 +91,25 @@ impl DockerEngine {
         };
 
         let mut stream = self.docker.build_image(options, None, Some(tar.into()));
-        let mut log = String::new();
         while let Some(item) = stream.next().await {
             let info = item.context("docker build stream error")?;
             if let Some(s) = info.stream {
-                log.push_str(&s);
+                let _ = progress.send(s);
+            }
+            // Milestone status lines (base image pull etc.); the per-layer
+            // progress-bar updates are skipped to keep the log readable.
+            if let Some(status) = info.status.filter(|_| info.progress.is_none()) {
+                let line = match &info.id {
+                    Some(id) => format!("{id}: {status}\n"),
+                    None => format!("{status}\n"),
+                };
+                let _ = progress.send(line);
             }
             if let Some(err) = info.error {
-                anyhow::bail!("docker build failed: {err}\n{log}");
+                anyhow::bail!("docker build failed: {err}");
             }
         }
-        Ok(log)
+        Ok(())
     }
 
     /// Create and start a container for the given image, publishing every
