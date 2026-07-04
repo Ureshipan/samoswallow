@@ -32,6 +32,8 @@ pub struct PortMap {
     /// `true` => bind to `0.0.0.0` (direct external access); `false` => bind
     /// to `127.0.0.1` so only Caddy (running locally) can reach it.
     pub external: bool,
+    /// "tcp" or "udp".
+    pub protocol: String,
 }
 
 /// Outcome of reconciling an existing container against Docker on startup.
@@ -125,7 +127,7 @@ impl DockerEngine {
         let mut exposed = HashMap::new();
         let mut bindings = HashMap::new();
         for p in ports {
-            let port_key = format!("{}/tcp", p.container);
+            let port_key = format!("{}/{}", p.container, p.protocol);
             exposed.insert(port_key.clone(), HashMap::new());
             let host_ip = if p.external { "0.0.0.0" } else { "127.0.0.1" };
             bindings.insert(

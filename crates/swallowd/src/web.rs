@@ -17,7 +17,7 @@ pub fn router(state: AppState) -> Router {
         .route("/apps/{id}", get(app_detail))
         .route("/apps/{id}/deploy", post(deploy_app))
         .route("/apps/{id}/settings", post(update_app_settings))
-        .route("/apps/{id}/ports/{port}/domain", post(update_port_domain))
+        .route("/apps/{id}/ports/{port}/settings", post(update_port_settings))
         .route("/apps/{id}/delete", post(delete_app))
         .route("/instances/{id}/restart", post(restart_instance))
         .route("/instances/{id}/stop", post(stop_instance))
@@ -324,12 +324,6 @@ async fn app_detail(State(state): State<AppState>, Path(id): Path<i64>) -> ApiRe
                             " (работает, когда поднят Caddy и домен указывает на сервер)"
                         }
                     }
-                    @if let Some(port) = app.external_port {
-                        div class="muted" style="margin-top:4px; font-size:12px" {
-                            "Внешний порт: " code { "0.0.0.0:" (port) }
-                            " (прямой доступ снаружи, помимо Caddy)"
-                        }
-                    }
                     @if let Some((host, target)) = app.data_mount() {
                         div class="muted" style="margin-top:4px; font-size:12px" {
                             "Данные: " code { (host) } " → " code { (target) }
@@ -366,30 +360,58 @@ async fn app_detail(State(state): State<AppState>, Path(id): Path<i64>) -> ApiRe
                 div class="card" {
                     h2 { "Порты и домены" }
                     p class="muted" {
-                        "Каждый порт из " code { "swallow.yaml" } " получает свой поддомен. "
-                        "Первый порт по умолчанию использует домен приложения, остальные — "
-                        code { "<домен><порт>" } ". Имя можно изменить — правка переживает редеплои."
+                        "Каждый TCP-порт из " code { "swallow.yaml" } " получает свой поддомен "
+                        "(первый — домен приложения, остальные — " code { "<домен><порт>" } "); "
+                        "имя можно менять, правка переживает редеплои. "
+                        "«Внешний порт» публикует порт напрямую на " code { "0.0.0.0" }
+                        " мимо Caddy — применяется при следующем деплое. "
+                        "UDP-порты Caddy проксировать не умеет, для них внешний порт — "
+                        "единственный способ достучаться снаружи."
                     }
                     table {
-                        thead { tr { th { "Порт" } th { "Поддомен" } th { "Адрес" } th { "" } } }
+                        thead { tr {
+                            th { "Порт" } th { "Поддомен (Caddy)" } th { "Внешний порт" }
+                            th { "Адрес" } th { "" }
+                        } }
                         tbody {
                             @for p in &ports {
+                                @let form_id = format!("port-form-{}", p.container_port);
                                 tr {
                                     td class="mono" {
                                         (p.container_port)
+                                        @if p.protocol == "udp" { " " span class="badge" { "udp" } }
                                         @if p.idx == 0 { " " span class="badge" { "основной" } }
                                     }
                                     td {
-                                        form class="inline" method="post"
-                                            action={ "/apps/" (app.id) "/ports/" (p.container_port) "/domain" }
-                                            style="display:flex; gap:6px; align-items:center" {
-                                            input type="text" name="domain" value=(p.domain)
-                                                style="max-width:200px";
+                                        @if p.protocol == "udp" {
+                                            span class="muted" { "— (не проксируется)" }
+                                        } @else {
+                                            input type="text" name="domain" form=(form_id)
+                                                value=(p.domain) style="max-width:180px";
+                                        }
+                                    }
+                                    td {
+                                        input type="text" inputmode="numeric" name="external_port"
+                                            form=(form_id) placeholder="—"
+                                            value=(p.external_port.map(|v| v.to_string()).unwrap_or_default())
+                                            style="max-width:100px";
+                                    }
+                                    td class="mono muted" {
+                                        @if p.protocol != "udp" {
+                                            div { (p.domain) "." (base) }
+                                        }
+                                        @if let Some(ext) = p.external_port {
+                                            div { "0.0.0.0:" (ext) "/" (p.protocol) }
+                                        } @else if p.protocol == "udp" {
+                                            span class="muted" { "задай внешний порт" }
+                                        }
+                                    }
+                                    td {
+                                        form id=(form_id) class="inline" method="post"
+                                            action={ "/apps/" (app.id) "/ports/" (p.container_port) "/settings" } {
                                             button type="submit" { "Сохранить" }
                                         }
                                     }
-                                    td class="mono muted" { (p.domain) "." (base) }
-                                    td {}
                                 }
                             }
                         }
@@ -400,20 +422,11 @@ async fn app_detail(State(state): State<AppState>, Path(id): Path<i64>) -> ApiRe
             div class="card" {
                 h2 { "Настройки" }
                 form method="post" action={ "/apps/" (app.id) "/settings" } {
-                    label for="external_port" { "Внешний порт" }
-                    input type="text" inputmode="numeric" name="external_port"
-                        id="external_port" placeholder="напр. 8081"
-                        value=(app.external_port.map(|p| p.to_string()).unwrap_or_default())
-                        style="max-width:160px";
-                    p class="muted" style="margin-top:8px" {
-                        "Если задан, основной (первый) порт инстанса публикуется напрямую на "
-                        code { "0.0.0.0:<порт>" }
-                        " и доступны снаружи (помимо поддомена Caddy). "
-                        "При деплое старый инстанс гасится до запуска нового — короткий простой. "
-                        "Пусто — случайный порт на " code { "127.0.0.1" } ", только через Caddy."
+                    p class="muted" style="margin-top:0" {
+                        "Внешние порты теперь настраиваются в карточке «Порты и домены» — "
+                        "отдельно для каждого порта."
                     }
-
-                    div class="grid" style="margin-top:14px" {
+                    div class="grid" {
                         div {
                             label for="data_dir" { "Папка для данных на хосте" }
                             input type="text" name="data_dir" id="data_dir"
@@ -574,8 +587,6 @@ async fn deploy_app(State(state): State<AppState>, Path(id): Path<i64>) -> Respo
 #[derive(Deserialize)]
 struct SettingsForm {
     #[serde(default)]
-    external_port: String,
-    #[serde(default)]
     data_dir: String,
     #[serde(default)]
     mount_path: String,
@@ -587,34 +598,45 @@ async fn update_app_settings(
     Form(form): Form<SettingsForm>,
 ) -> ApiResult<Redirect> {
     App::get(&state.db, id).await?;
-    // Empty field clears the port; otherwise it must parse as a number.
-    let port = match form.external_port.trim() {
+    let (data_dir, mount_path) =
+        crate::api::validate_data_mount(Some(&form.data_dir), Some(&form.mount_path))?;
+    App::set_data_mount(&state.db, id, data_dir.as_deref(), mount_path.as_deref()).await?;
+    Ok(Redirect::to(&format!("/apps/{id}")))
+}
+
+#[derive(Deserialize)]
+struct PortSettingsForm {
+    #[serde(default)]
+    domain: String,
+    #[serde(default)]
+    external_port: String,
+}
+
+async fn update_port_settings(
+    State(state): State<AppState>,
+    Path((id, port)): Path<(i64, i64)>,
+    Form(form): Form<PortSettingsForm>,
+) -> ApiResult<Redirect> {
+    let row = crate::models::AppPort::get(&state.db, id, port)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+
+    // Empty field clears the external port; otherwise it must be a number.
+    let external = match form.external_port.trim() {
         "" => None,
         s => Some(
             s.parse::<i64>()
                 .map_err(|_| ApiError::BadRequest("external port must be a number".into()))?,
         ),
     };
-    let port = crate::api::validate_external_port(port)?;
-    let (data_dir, mount_path) =
-        crate::api::validate_data_mount(Some(&form.data_dir), Some(&form.mount_path))?;
-    App::set_external_port(&state.db, id, port).await?;
-    App::set_data_mount(&state.db, id, data_dir.as_deref(), mount_path.as_deref()).await?;
-    Ok(Redirect::to(&format!("/apps/{id}")))
-}
+    crate::api::set_port_external(&state, id, port, external).await?;
 
-#[derive(Deserialize)]
-struct PortDomainForm {
-    #[serde(default)]
-    domain: String,
-}
-
-async fn update_port_domain(
-    State(state): State<AppState>,
-    Path((id, port)): Path<(i64, i64)>,
-    Form(form): Form<PortDomainForm>,
-) -> ApiResult<Redirect> {
-    crate::api::set_port_domain(&state, id, port, &form.domain).await?;
+    // UDP ports have no subdomain (Caddy can't proxy them) — the form omits
+    // the field, so only touch the domain for TCP ports.
+    let domain = form.domain.trim();
+    if row.protocol != "udp" && !domain.is_empty() && domain != row.domain {
+        crate::api::set_port_domain(&state, id, port, domain).await?;
+    }
     Ok(Redirect::to(&format!("/apps/{id}")))
 }
 

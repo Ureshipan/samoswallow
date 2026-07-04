@@ -22,9 +22,9 @@ pub struct App {
     pub manifest: Option<String>,
     /// Secret used to verify incoming push webhooks (HMAC-SHA256).
     pub webhook_secret: Option<String>,
-    /// Fixed host port to publish instances on (bound to 0.0.0.0). When `None`,
-    /// a random localhost port is assigned per instance and traffic only flows
-    /// through Caddy.
+    /// Legacy app-level fixed external port. Superseded by the per-port
+    /// `app_ports.external_port`; kept only to seed the primary port's row the
+    /// first time it is created (apps that predate per-port settings).
     pub external_port: Option<i64>,
     /// Absolute host directory bind-mounted into every instance for persistent
     /// data (databases, uploads…). `None` => no mount.
@@ -125,20 +125,6 @@ impl App {
         Ok(())
     }
 
-    /// Set (or clear, with `None`) the fixed external port for an app.
-    pub async fn set_external_port(
-        db: &SqlitePool,
-        id: i64,
-        port: Option<i64>,
-    ) -> sqlx::Result<()> {
-        sqlx::query("UPDATE apps SET external_port = ? WHERE id = ?")
-            .bind(port)
-            .bind(id)
-            .execute(db)
-            .await?;
-        Ok(())
-    }
-
     /// Set (or clear, with `None`) the persistent data mount for an app. An
     /// empty `mount_path` falls back to `/data` at run time.
     pub async fn set_data_mount(
@@ -181,13 +167,19 @@ pub struct AppPort {
     pub domain: String,
     /// Position in the manifest's `ports` list (0 = primary port).
     pub idx: i64,
+    /// "tcp" or "udp", synced from the manifest. UDP ports get no Caddy route.
+    pub protocol: String,
+    /// Fixed host port to publish this port on (bound to 0.0.0.0). `None` =>
+    /// random localhost port, reachable through Caddy only. User-editable;
+    /// survives redeploys. Applied on the next deploy.
+    pub external_port: Option<i64>,
 }
 
 impl AppPort {
     /// All routable ports of an app in manifest order (primary first).
     pub async fn list_for_app(db: &SqlitePool, app_id: i64) -> sqlx::Result<Vec<AppPort>> {
         sqlx::query_as::<_, AppPort>(
-            "SELECT app_id, container_port, domain, idx \
+            "SELECT app_id, container_port, domain, idx, protocol, external_port \
              FROM app_ports WHERE app_id = ? ORDER BY idx, container_port",
         )
         .bind(app_id)
@@ -201,7 +193,7 @@ impl AppPort {
         container_port: i64,
     ) -> sqlx::Result<Option<AppPort>> {
         sqlx::query_as::<_, AppPort>(
-            "SELECT app_id, container_port, domain, idx \
+            "SELECT app_id, container_port, domain, idx, protocol, external_port \
              FROM app_ports WHERE app_id = ? AND container_port = ?",
         )
         .bind(app_id)
@@ -220,33 +212,42 @@ impl AppPort {
     pub async fn sync_with_manifest(
         db: &SqlitePool,
         app: &App,
-        ports: &[u16],
+        ports: &[crate::manifest::PortSpec],
     ) -> sqlx::Result<(Vec<AppPort>, Vec<i64>)> {
         let existing = Self::list_for_app(db, app.id).await?;
 
-        for (i, &port) in ports.iter().enumerate() {
-            let port = port as i64;
+        for (i, spec) in ports.iter().enumerate() {
+            let port = spec.container as i64;
             if existing.iter().any(|p| p.container_port == port) {
-                sqlx::query("UPDATE app_ports SET idx = ? WHERE app_id = ? AND container_port = ?")
-                    .bind(i as i64)
-                    .bind(app.id)
-                    .bind(port)
-                    .execute(db)
-                    .await?;
+                sqlx::query(
+                    "UPDATE app_ports SET idx = ?, protocol = ? \
+                     WHERE app_id = ? AND container_port = ?",
+                )
+                .bind(i as i64)
+                .bind(&spec.protocol)
+                .bind(app.id)
+                .bind(port)
+                .execute(db)
+                .await?;
             } else {
                 let domain = if i == 0 {
                     app.domain.clone()
                 } else {
                     format!("{}{}", app.domain, port)
                 };
+                // Seed the primary row's external port from the legacy
+                // app-level setting so pre-per-port apps keep their binding.
+                let external = if i == 0 { app.external_port } else { None };
                 sqlx::query(
-                    "INSERT INTO app_ports (app_id, container_port, domain, idx) \
-                     VALUES (?, ?, ?, ?)",
+                    "INSERT INTO app_ports (app_id, container_port, domain, idx, protocol, external_port) \
+                     VALUES (?, ?, ?, ?, ?, ?)",
                 )
                 .bind(app.id)
                 .bind(port)
                 .bind(&domain)
                 .bind(i as i64)
+                .bind(&spec.protocol)
+                .bind(external)
                 .execute(db)
                 .await?;
             }
@@ -254,7 +255,7 @@ impl AppPort {
 
         let mut removed = Vec::new();
         for old in &existing {
-            if !ports.iter().any(|&p| p as i64 == old.container_port) {
+            if !ports.iter().any(|p| p.container as i64 == old.container_port) {
                 sqlx::query("DELETE FROM app_ports WHERE app_id = ? AND container_port = ?")
                     .bind(app.id)
                     .bind(old.container_port)
@@ -280,6 +281,45 @@ impl AppPort {
             .execute(db)
             .await?;
         Ok(())
+    }
+
+    /// Set (or clear, with `None`) the fixed external port of one container
+    /// port. Takes effect on the next deploy.
+    pub async fn set_external_port(
+        db: &SqlitePool,
+        app_id: i64,
+        container_port: i64,
+        port: Option<i64>,
+    ) -> sqlx::Result<()> {
+        sqlx::query(
+            "UPDATE app_ports SET external_port = ? WHERE app_id = ? AND container_port = ?",
+        )
+        .bind(port)
+        .bind(app_id)
+        .bind(container_port)
+        .execute(db)
+        .await?;
+        Ok(())
+    }
+
+    /// Whether `port` is already used as an external port by a different
+    /// app/port row (two containers can't bind the same host port).
+    pub async fn external_port_taken(
+        db: &SqlitePool,
+        port: i64,
+        app_id: i64,
+        container_port: i64,
+    ) -> sqlx::Result<bool> {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM app_ports \
+             WHERE external_port = ? AND NOT (app_id = ? AND container_port = ?)",
+        )
+        .bind(port)
+        .bind(app_id)
+        .bind(container_port)
+        .fetch_one(db)
+        .await?;
+        Ok(n > 0)
     }
 
     /// Whether `domain` is already taken by another app or another port

@@ -32,6 +32,10 @@ pub struct Manifest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PortSpec {
     pub container: u16,
+    /// "tcp" (default) or "udp". UDP ports can't be proxied by Caddy — give
+    /// them a fixed external port in the UI/API to reach them from outside.
+    #[serde(default = "default_protocol")]
+    pub protocol: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -67,6 +71,10 @@ fn default_dockerfile() -> String {
     "./Dockerfile".to_string()
 }
 
+fn default_protocol() -> String {
+    "tcp".to_string()
+}
+
 fn default_instances() -> u32 {
     1
 }
@@ -81,12 +89,17 @@ pub enum ManifestError {
     MissingDomain,
     #[error("manifest must declare at least one port")]
     NoPorts,
+    #[error("port {0}: protocol must be 'tcp' or 'udp', got '{1}'")]
+    BadProtocol(u16, String),
 }
 
 impl Manifest {
     /// Parse and validate a manifest from raw YAML.
     pub fn parse(raw: &str) -> Result<Self, ManifestError> {
-        let m: Manifest = serde_yaml::from_str(raw)?;
+        let mut m: Manifest = serde_yaml::from_str(raw)?;
+        for p in &mut m.ports {
+            p.protocol = p.protocol.trim().to_ascii_lowercase();
+        }
         m.validate()?;
         Ok(m)
     }
@@ -101,17 +114,22 @@ impl Manifest {
         if self.ports.is_empty() {
             return Err(ManifestError::NoPorts);
         }
+        for p in &self.ports {
+            if p.protocol != "tcp" && p.protocol != "udp" {
+                return Err(ManifestError::BadProtocol(p.container, p.protocol.clone()));
+            }
+        }
         Ok(())
     }
 
-    /// All declared container ports in manifest order, duplicates removed.
-    /// The first one is the app's primary port.
-    pub fn container_ports(&self) -> Vec<u16> {
+    /// All declared ports in manifest order, duplicates (same container port)
+    /// removed. The first one is the app's primary port.
+    pub fn unique_ports(&self) -> Vec<PortSpec> {
         let mut seen = std::collections::HashSet::new();
         self.ports
             .iter()
-            .map(|p| p.container)
-            .filter(|p| seen.insert(*p))
+            .filter(|p| seen.insert(p.container))
+            .cloned()
             .collect()
     }
 }
@@ -140,7 +158,11 @@ scale:
 "#;
         let m = Manifest::parse(yaml).unwrap();
         assert_eq!(m.name, "my-app");
-        assert_eq!(m.container_ports(), vec![3000]);
+        assert_eq!(
+            m.unique_ports().iter().map(|p| p.container).collect::<Vec<_>>(),
+            vec![3000]
+        );
+        assert_eq!(m.unique_ports()[0].protocol, "tcp");
         assert_eq!(m.scale.default_instances, 2);
         assert_eq!(m.env.get("NODE_ENV").unwrap(), "production");
     }
@@ -169,7 +191,35 @@ ports:
   - container: 3000
 "#;
         let m = Manifest::parse(yaml).unwrap();
-        assert_eq!(m.container_ports(), vec![3000, 9090]);
+        assert_eq!(
+            m.unique_ports().iter().map(|p| p.container).collect::<Vec<_>>(),
+            vec![3000, 9090]
+        );
+    }
+
+    #[test]
+    fn parses_udp_protocol() {
+        let yaml = r#"
+name: game
+domain: game
+ports:
+  - container: 8080
+  - container: 27015
+    protocol: UDP
+"#;
+        let m = Manifest::parse(yaml).unwrap();
+        let ports = m.unique_ports();
+        assert_eq!(ports[0].protocol, "tcp");
+        assert_eq!(ports[1].protocol, "udp");
+    }
+
+    #[test]
+    fn rejects_bad_protocol() {
+        let yaml = "name: x\ndomain: x\nports:\n  - container: 80\n    protocol: sctp\n";
+        assert!(matches!(
+            Manifest::parse(yaml),
+            Err(ManifestError::BadProtocol(80, _))
+        ));
     }
 
     #[test]

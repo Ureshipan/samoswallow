@@ -45,6 +45,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/apps/{id}/settings", post(update_app_settings))
         .route("/api/apps/{id}/ports", get(list_app_ports))
         .route("/api/apps/{id}/ports/{port}/domain", post(update_port_domain))
+        .route(
+            "/api/apps/{id}/ports/{port}/external",
+            post(update_port_external),
+        )
         .route("/api/apps/{id}/deploy", post(deploy_app))
         .route("/api/apps/{id}/builds", get(list_builds))
         .route("/api/builds/{id}/rollback", post(rollback_build))
@@ -161,8 +165,6 @@ async fn create_app(
 
 #[derive(Deserialize)]
 struct UpdateSettings {
-    /// Fixed host port to publish instances on; `null` clears it (Caddy-only).
-    external_port: Option<i64>,
     /// Host directory for persistent data; `null`/empty clears it.
     #[serde(default)]
     data_dir: Option<String>,
@@ -177,10 +179,8 @@ async fn update_app_settings(
     Json(body): Json<UpdateSettings>,
 ) -> ApiResult<Json<App>> {
     App::get(&state.db, id).await?;
-    let port = validate_external_port(body.external_port)?;
     let (data_dir, mount_path) =
         validate_data_mount(body.data_dir.as_deref(), body.mount_path.as_deref())?;
-    App::set_external_port(&state.db, id, port).await?;
     App::set_data_mount(&state.db, id, data_dir.as_deref(), mount_path.as_deref()).await?;
     Ok(Json(App::get(&state.db, id).await?))
 }
@@ -234,6 +234,50 @@ async fn update_port_domain(
 ) -> ApiResult<Json<AppPort>> {
     let row = set_port_domain(&state, id, port, &body.domain).await?;
     Ok(Json(row))
+}
+
+#[derive(Deserialize)]
+struct UpdatePortExternal {
+    /// Fixed 0.0.0.0 host port for this container port; `null` clears it.
+    external_port: Option<i64>,
+}
+
+async fn update_port_external(
+    State(state): State<AppState>,
+    Path((id, port)): Path<(i64, i64)>,
+    Json(body): Json<UpdatePortExternal>,
+) -> ApiResult<Json<AppPort>> {
+    let row = set_port_external(&state, id, port, body.external_port).await?;
+    Ok(Json(row))
+}
+
+/// Set (or clear) the fixed external port of one container port. Takes effect
+/// on the next deploy (the running container keeps its current bindings).
+/// Shared by the JSON API and the web UI.
+pub(crate) async fn set_port_external(
+    state: &AppState,
+    app_id: i64,
+    container_port: i64,
+    external_port: Option<i64>,
+) -> Result<AppPort, ApiError> {
+    App::get(&state.db, app_id).await?;
+    AppPort::get(&state.db, app_id, container_port)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+
+    let port = validate_external_port(external_port)?;
+    if let Some(p) = port {
+        if AppPort::external_port_taken(&state.db, p, app_id, container_port).await? {
+            return Err(ApiError::BadRequest(format!(
+                "external port {p} is already used by another app/port"
+            )));
+        }
+    }
+    AppPort::set_external_port(&state.db, app_id, container_port, port).await?;
+
+    AppPort::get(&state.db, app_id, container_port)
+        .await?
+        .ok_or(ApiError::NotFound)
 }
 
 /// Validate a subdomain label: lowercase it and require a DNS-label shape

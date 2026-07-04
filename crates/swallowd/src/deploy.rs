@@ -95,7 +95,7 @@ impl Deployer {
         // Register the manifest's ports right away — before the (possibly
         // long) build — so the "ports & domains" section shows up and the
         // subdomains can be renamed without waiting for the build to finish.
-        let (_, removed) = AppPort::sync_with_manifest(&self.db, app, &manifest.container_ports())
+        let (_, removed) = AppPort::sync_with_manifest(&self.db, app, &manifest.unique_ports())
             .await
             .context("syncing app ports")?;
         for port in removed {
@@ -209,9 +209,10 @@ impl Deployer {
         build_id: i64,
         image_tag: &str,
     ) -> Result<(i64, String, u16)> {
-        // Sync the per-port domain rows with the manifest: new ports get a
-        // default domain, ports dropped from the manifest lose their route.
-        let ports = manifest.container_ports();
+        // Sync the per-port rows with the manifest: new ports get a default
+        // domain, ports dropped from the manifest lose their route. The synced
+        // rows are the source of truth for protocol and external port below.
+        let ports = manifest.unique_ports();
         let (port_rows, removed) = AppPort::sync_with_manifest(&self.db, app, &ports)
             .await
             .context("syncing app ports")?;
@@ -221,25 +222,28 @@ impl Deployer {
 
         // A fixed external port can only be held by one container at a time, so
         // the old instance must be retired before the new one can bind it (this
-        // costs a short downtime window). A random localhost port lets the new
-        // instance start alongside the old one (blue-green) and retire it after.
-        // The external port (if any) applies to the primary (first) port only;
-        // extra ports always get a random localhost port.
-        let external = app.external_port.is_some();
-        if external {
+        // costs a short downtime window). With only random localhost ports the
+        // new instance starts alongside the old one (blue-green) and the old
+        // one is retired after.
+        let has_fixed = port_rows.iter().any(|r| r.external_port.is_some());
+        if has_fixed {
             self.retire_old_instances(app.id, -1).await;
         }
-        let mut mappings = Vec::with_capacity(ports.len());
-        for (i, &cport) in ports.iter().enumerate() {
-            let host = match app.external_port.filter(|_| i == 0) {
-                Some(p) => u16::try_from(p)
-                    .map_err(|_| anyhow::anyhow!("external_port {p} out of range"))?,
-                None => pick_free_port().context("allocating host port")?,
+        let mut mappings = Vec::with_capacity(port_rows.len());
+        for row in &port_rows {
+            let (host, external) = match row.external_port {
+                Some(p) => (
+                    u16::try_from(p)
+                        .map_err(|_| anyhow::anyhow!("external_port {p} out of range"))?,
+                    true,
+                ),
+                None => (pick_free_port().context("allocating host port")?, false),
             };
             mappings.push(PortMap {
-                container: cport,
+                container: row.container_port as u16,
                 host,
-                external: i == 0 && external,
+                external,
+                protocol: row.protocol.clone(),
             });
         }
         let host_port = mappings[0].host;
@@ -273,14 +277,20 @@ impl Deployer {
             &serde_json::to_string(&port_json)?,
         )
         .await?;
-        info!(app = %app.name, instance_id, host_port, external, ports = ports.len(), "instance started");
+        info!(app = %app.name, instance_id, host_port, has_fixed, ports = port_rows.len(), "instance started");
 
-        // Point Caddy at the new instance, one route per port (best-effort in
-        // dev). The pre-multi-port route id is retired so it can't shadow the
-        // per-port routes.
+        // Point Caddy at the new instance, one route per TCP port (best-effort
+        // in dev). UDP ports can't go through Caddy — they are reachable only
+        // via their external port, so any stale route is dropped instead. The
+        // pre-multi-port route id is retired so it can't shadow the per-port
+        // routes.
         let _ = self.caddy.remove_app_route(app.id).await;
         let mut primary_host = format!("{}.{}", app.domain, self.config.base_domain);
         for row in &port_rows {
+            if row.protocol == "udp" {
+                let _ = self.caddy.remove_app_port_route(app.id, row.container_port).await;
+                continue;
+            }
             let Some(&hp) = port_json.get(&row.container_port) else { continue };
             let host = format!("{}.{}", row.domain, self.config.base_domain);
             if row.idx == 0 {
@@ -296,9 +306,9 @@ impl Deployer {
             }
         }
 
-        // For a random port, the new instance is already serving — retire the
-        // rest now. For a fixed port the old one was retired up front.
-        if !external {
+        // With no fixed ports the new instance is already serving — retire the
+        // rest now. Otherwise the old one was retired up front.
+        if !has_fixed {
             self.retire_old_instances(app.id, instance_id).await;
         }
         Ok((instance_id, primary_host, host_port))
@@ -326,7 +336,7 @@ impl Deployer {
             let mut port_rows = AppPort::list_for_app(&self.db, app.id).await?;
             if port_rows.is_empty() {
                 if let Some(m) = app.manifest.as_deref().and_then(|raw| Manifest::parse(raw).ok()) {
-                    port_rows = AppPort::sync_with_manifest(&self.db, &app, &m.container_ports())
+                    port_rows = AppPort::sync_with_manifest(&self.db, &app, &m.unique_ports())
                         .await?
                         .0;
                 }
@@ -379,6 +389,10 @@ impl Deployer {
             }
             let _ = self.caddy.remove_app_route(app.id).await;
             for row in &port_rows {
+                // UDP ports have no Caddy route — external port only.
+                if row.protocol == "udp" {
+                    continue;
+                }
                 let Some(upstreams) = upstreams_by_port.get(&row.container_port) else {
                     continue;
                 };
