@@ -22,6 +22,7 @@ pub struct DockerEngine {
 /// Result of running a container.
 pub struct RunningContainer {
     pub container_id: String,
+    pub ports: std::collections::BTreeMap<i64, i64>,
 }
 
 /// One published port of a container: which container port to expose on which
@@ -48,10 +49,17 @@ pub enum ContainerStatus {
 }
 
 impl DockerEngine {
+    #[cfg(test)]
+    pub fn for_test(url: &str) -> Self {
+        Self {
+            docker: Docker::connect_with_http(url, 2, bollard::API_DEFAULT_VERSION).unwrap(),
+        }
+    }
+
     /// Connect to the local Docker daemon (unix socket / npipe / DOCKER_HOST).
     pub fn connect() -> Result<Self> {
-        let docker = Docker::connect_with_local_defaults()
-            .context("connecting to Docker daemon")?;
+        let docker =
+            Docker::connect_with_local_defaults().context("connecting to Docker daemon")?;
         Ok(Self { docker })
     }
 
@@ -72,7 +80,8 @@ impl DockerEngine {
         tag: &str,
         progress: tokio::sync::mpsc::UnboundedSender<String>,
     ) -> Result<()> {
-        let tar = tar_directory(context_dir).context("creating build context tarball")?;
+        let context_dir = context_dir.to_path_buf();
+        let tar = tokio::task::spawn_blocking(move || tar_directory(&context_dir)).await??;
         // Uploading the context produces no build output, so announce it —
         // on a fat repo this phase alone can look like a hang.
         let _ = progress.send(format!(
@@ -88,7 +97,6 @@ impl DockerEngine {
             t: tag.to_string(),
             rm: true,
             forcerm: true,
-            networkmode: "host".to_string(),
             ..Default::default()
         };
 
@@ -203,14 +211,129 @@ impl DockerEngine {
             .await
             .context("creating container")?;
 
-        self.docker
-            .start_container(&created.id, None::<StartContainerOptions<String>>)
-            .await
-            .context("starting container")?;
+        let start = async {
+            self.docker
+                .start_container(&created.id, None::<StartContainerOptions<String>>)
+                .await
+                .context("starting container")?;
+            let info = self.docker.inspect_container(&created.id, None).await?;
+            let bindings = info
+                .network_settings
+                .and_then(|n| n.ports)
+                .context("container has no published ports")?;
+            let mut actual = std::collections::BTreeMap::new();
+            for port in ports {
+                let key = format!("{}/{}", port.container, port.protocol);
+                let host = bindings
+                    .get(&key)
+                    .and_then(|p| p.as_ref())
+                    .and_then(|p| p.first())
+                    .and_then(|p| p.host_port.as_ref())
+                    .context("Docker did not allocate a host port")?;
+                actual.insert(i64::from(port.container), host.parse::<i64>()?);
+            }
+            anyhow::Ok(actual)
+        }
+        .await;
+        match start {
+            Ok(ports) => Ok(RunningContainer {
+                container_id: created.id,
+                ports,
+            }),
+            Err(error) => {
+                self.stop_and_remove(&created.id)
+                    .await
+                    .context("cleaning up container after startup failure")?;
+                Err(error)
+            }
+        }
+    }
 
-        Ok(RunningContainer {
-            container_id: created.id,
+    pub async fn image_id(&self, tag: &str) -> Result<String> {
+        self.docker
+            .inspect_image(tag)
+            .await?
+            .id
+            .context("image has no immutable id")
+    }
+
+    /// Stop without removing: a fixed-port deployment can restart the previous
+    /// container if its replacement fails to start, become ready, or route.
+    pub async fn stop(&self, id: &str) -> Result<()> {
+        self.docker
+            .stop_container(id, Some(StopContainerOptions { t: 10 }))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn wait_ready(
+        &self,
+        id: &str,
+        manifest: &Manifest,
+        ports: &std::collections::BTreeMap<i64, i64>,
+        timeout: std::time::Duration,
+    ) -> Result<()> {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(2))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        tokio::time::timeout(timeout, async {
+            loop {
+                let info = self.docker.inspect_container(id, None).await?;
+                let state = info.state.context("container state missing")?;
+                anyhow::ensure!(
+                    state.running == Some(true),
+                    "new container exited before becoming ready"
+                );
+                let docker_healthy = state
+                    .health
+                    .as_ref()
+                    .and_then(|h| h.status.as_ref())
+                    .is_none_or(|s| s.to_string() == "healthy");
+                let mut ready = docker_healthy;
+                for port in manifest
+                    .unique_ports()
+                    .iter()
+                    .filter(|p| p.protocol == "tcp")
+                {
+                    let host_port = ports
+                        .get(&i64::from(port.container))
+                        .context("published port missing")?;
+                    ready &= matches!(
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(1),
+                            tokio::net::TcpStream::connect(format!("127.0.0.1:{host_port}"))
+                        )
+                        .await,
+                        Ok(Ok(_))
+                    );
+                }
+                if let Some(check) = &manifest.healthcheck {
+                    let primary = manifest
+                        .ports
+                        .first()
+                        .context("healthcheck requires a port")?;
+                    anyhow::ensure!(
+                        primary.protocol == "tcp",
+                        "HTTP healthcheck requires a primary TCP port"
+                    );
+                    let port = ports
+                        .get(&i64::from(primary.container))
+                        .context("healthcheck port missing")?;
+                    ready &= client
+                        .get(format!("http://127.0.0.1:{port}{}", check.path))
+                        .send()
+                        .await
+                        .is_ok_and(|r| r.status().is_success());
+                }
+                if ready {
+                    return anyhow::Ok(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
         })
+        .await
+        .context("new container did not become ready before the deadline")?
     }
 
     /// Stop and remove a container by id. Missing containers are ignored.
@@ -238,10 +361,7 @@ impl DockerEngine {
     pub async fn ensure_running(&self, container_id: &str) -> Result<ContainerStatus> {
         match self.docker.inspect_container(container_id, None).await {
             Ok(info) => {
-                let running = info
-                    .state
-                    .and_then(|s| s.running)
-                    .unwrap_or(false);
+                let running = info.state.and_then(|s| s.running).unwrap_or(false);
                 if running {
                     Ok(ContainerStatus::Running)
                 } else {
@@ -324,8 +444,8 @@ pub struct StatsSnapshot {
 }
 
 fn compute_cpu_percent(s: &bollard::container::Stats) -> f64 {
-    let cpu_delta = s.cpu_stats.cpu_usage.total_usage as f64
-        - s.precpu_stats.cpu_usage.total_usage as f64;
+    let cpu_delta =
+        s.cpu_stats.cpu_usage.total_usage as f64 - s.precpu_stats.cpu_usage.total_usage as f64;
     let system_delta = s.cpu_stats.system_cpu_usage.unwrap_or(0) as f64
         - s.precpu_stats.system_cpu_usage.unwrap_or(0) as f64;
     let online = s.cpu_stats.online_cpus.unwrap_or(1).max(1) as f64;
@@ -392,5 +512,95 @@ mod tests {
         assert_eq!(parse_cpus(Some("0.5")), Some(500_000_000));
         assert_eq!(parse_cpus(Some("2")), Some(2_000_000_000));
         assert_eq!(parse_cpus(None), None);
+    }
+}
+
+#[cfg(test)]
+mod real_docker_tests {
+    use super::*;
+    use std::process::Command;
+
+    /// Builds a static local HTTP server from scratch, so the smoke test never
+    /// pulls an image or depends on the operator's application containers.
+    #[tokio::test]
+    #[ignore = "requires local Docker daemon and gcc with static libc"]
+    async fn real_docker_allocates_port_and_serves_healthcheck() {
+        let dir =
+            std::env::temp_dir().join(format!("swallow-docker-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = r#"
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <string.h>
+int main(void) {
+    int fd=socket(AF_INET, SOCK_STREAM, 0), yes=1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    struct sockaddr_in addr={.sin_family=AF_INET,.sin_port=htons(3000),.sin_addr.s_addr=htonl(INADDR_ANY)};
+    if(bind(fd,(struct sockaddr*)&addr,sizeof(addr))||listen(fd,8)) return 1;
+    for(;;){int client=accept(fd,0,0); if(client<0) return 2;
+        char request[1024]; read(client,request,sizeof(request));
+        const char *response="HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+        write(client,response,strlen(response)); close(client);}
+}
+"#;
+        let source_path = dir.join("server.c");
+        std::fs::write(&source_path, source).unwrap();
+        let binary_path = dir.join("server");
+        let compile = Command::new("gcc")
+            .args(["-static", "-O2", "-s", "-o"])
+            .arg(&binary_path)
+            .arg(&source_path)
+            .output()
+            .unwrap();
+        assert!(
+            compile.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        std::fs::write(
+            dir.join("Dockerfile"),
+            "FROM scratch\nCOPY server /server\nEXPOSE 3000\nCMD [\"/server\"]\n",
+        )
+        .unwrap();
+        let engine = DockerEngine::connect().unwrap();
+        let tag = format!("samoswallow-smoke:{}", uuid::Uuid::new_v4().simple());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        engine
+            .build_image(&dir, "Dockerfile", &tag, tx)
+            .await
+            .unwrap();
+        let manifest = crate::manifest::Manifest::parse("name: smoke\ndomain: smoke\nports:\n  - container: 3000\nhealthcheck:\n  path: /health\n").unwrap();
+        let mapping = PortMap {
+            container: 3000,
+            host: 0,
+            external: false,
+            protocol: "tcp".into(),
+        };
+        let running = engine
+            .run_container(
+                &tag,
+                &format!("sw-smoke-{}", uuid::Uuid::new_v4().simple()),
+                &manifest,
+                &[mapping],
+                None,
+            )
+            .await
+            .unwrap();
+        let result = engine
+            .wait_ready(
+                &running.container_id,
+                &manifest,
+                &running.ports,
+                std::time::Duration::from_secs(15),
+            )
+            .await;
+        let host_port = running.ports[&3000];
+        let response = reqwest::get(format!("http://127.0.0.1:{host_port}/health")).await;
+        engine.stop_and_remove(&running.container_id).await.unwrap();
+        engine.docker.remove_image(&tag, None, None).await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        result.unwrap();
+        assert_eq!(response.unwrap().status(), reqwest::StatusCode::OK);
     }
 }

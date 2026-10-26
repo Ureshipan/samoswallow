@@ -9,11 +9,12 @@ use crate::caddy::CaddyClient;
 use crate::config::Config;
 use crate::docker::{ContainerStatus, DockerEngine, PortMap};
 use crate::manifest::Manifest;
-use crate::models::{set_app_manifest, App, AppPort, Build, Instance};
+use crate::models::{App, AppPort, Build, Instance};
 
 /// Everything the deploy pipeline needs to do its job.
 #[derive(Clone)]
 pub struct Deployer {
+    pub operations: crate::operations::Operations,
     pub db: SqlitePool,
     pub docker: DockerEngine,
     pub caddy: CaddyClient,
@@ -41,25 +42,25 @@ impl Deployer {
     /// its log, so the whole pipeline (clone, manifest, build, run) is visible
     /// in the UI while it happens — including failures.
     pub async fn deploy(&self, app_id: i64) -> Result<DeployResult> {
-        let app = App::get(&self.db, app_id)
-            .await
-            .context("loading app")?;
+        let _app_guard = self.operations.app(app_id).await;
+        let app = App::get(&self.db, app_id).await.context("loading app")?;
         let build_id = Build::create(&self.db, app_id, "").await?;
-        match self.deploy_inner(&app, build_id).await {
+        let result = self.deploy_inner(&app, build_id).await;
+        let work_dir = self
+            .config
+            .state_dir
+            .join("repos")
+            .join(format!("{}-{build_id}", app.id));
+        if let Err(e) = tokio::fs::remove_dir_all(&work_dir).await {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                warn!(error = %e, "could not remove build workspace");
+            }
+        }
+        match result {
             Ok(r) => Ok(r),
             Err(e) => {
                 let msg = format!("\n==> ОШИБКА: {e:#}\n");
-                // Don't demote a build whose image was actually produced —
-                // only post-build steps (run/route) failed then.
-                let status = Build::get(&self.db, build_id)
-                    .await
-                    .map(|b| b.status)
-                    .unwrap_or_default();
-                if status == "success" {
-                    let _ = Build::append_log(&self.db, build_id, &msg).await;
-                } else {
-                    let _ = Build::mark_failed(&self.db, build_id, &msg).await;
-                }
+                let _ = Build::mark_failed(&self.db, build_id, &msg).await;
                 Err(e)
             }
         }
@@ -69,13 +70,22 @@ impl Deployer {
         let mut log = String::new();
 
         // 1. Clone the repo at the configured branch.
-        let work_dir = self.config.state_dir.join("repos").join(app.id.to_string());
+        let work_dir = self
+            .config
+            .state_dir
+            .join("repos")
+            .join(format!("{}-{build_id}", app.id));
         log.push_str(&format!(
             "==> git clone {} (ветка {})\n",
             app.repo_url, app.default_branch
         ));
         Build::set_logs(&self.db, build_id, &log).await?;
-        let clone_out = clone_repo(app, &work_dir).await?;
+        let clone_out = tokio::time::timeout(
+            std::time::Duration::from_secs(300),
+            clone_repo(app, &work_dir),
+        )
+        .await
+        .context("git clone timed out")??;
         if !clone_out.trim().is_empty() {
             log.push_str(clone_out.trim_end());
             log.push('\n');
@@ -90,21 +100,9 @@ impl Deployer {
             .await
             .context("reading swallow.yaml from repo")?;
         let manifest = Manifest::parse(&manifest_raw).context("parsing swallow.yaml")?;
-        set_app_manifest(&self.db, app.id, &manifest_raw).await?;
-
-        // Register the manifest's ports right away — before the (possibly
-        // long) build — so the "ports & domains" section shows up and the
-        // subdomains can be renamed without waiting for the build to finish.
-        let (_, removed) = AppPort::sync_with_manifest(&self.db, app, &manifest.unique_ports())
-            .await
-            .context("syncing app ports")?;
-        for port in removed {
-            let _ = self.caddy.remove_app_port_route(app.id, port).await;
-        }
-
-        // 3. Build the image, streaming the log into the Build row as it
-        // happens so the UI can follow along.
-        let image_tag = format!("samoswallow/{}:{}", app.name, &commit_sha[..short_len(&commit_sha)]);
+        // A build owns its workspace and tag. Live ports/manifest remain untouched
+        // until readiness and the complete Caddy switch have succeeded.
+        let image_tag = format!("samoswallow/app-{}:build-{build_id}", app.id);
         log.push_str(&format!("==> docker build → {image_tag}\n"));
         Build::set_logs(&self.db, build_id, &log).await?;
 
@@ -142,9 +140,7 @@ impl Deployer {
         // flushed everything and hands the full log back.
         let build_log = writer.await.unwrap_or_default();
         match build_res {
-            Ok(Ok(())) => {
-                Build::mark_success(&self.db, build_id, &image_tag, &build_log).await?;
-            }
+            Ok(Ok(())) => {}
             Ok(Err(e)) => return Err(e).context("building image"),
             Err(_) => anyhow::bail!(
                 "build timed out after {} minutes",
@@ -153,11 +149,30 @@ impl Deployer {
         }
         info!(app = %app.name, %image_tag, "image built ({} bytes of log)", build_log.len());
 
+        let image_id = self.docker.image_id(&image_tag).await?;
+        Build::snapshot(&self.db, build_id, &manifest_raw, &image_id).await?;
+        Build::append_log(
+            &self.db,
+            build_id,
+            "\n==> Проверка готовности и переключение маршрутов…\n",
+        )
+        .await?;
         // 4-6. Run a new instance, route it, retire old ones.
         let (instance_id, host, host_port) = self
-            .run_and_route(app, &manifest, build_id, &image_tag)
+            .run_and_route(app, &manifest, build_id, &image_id)
             .await?;
 
+        let final_log = Build::get(&self.db, build_id)
+            .await?
+            .logs
+            .unwrap_or_default();
+        Build::mark_success(
+            &self.db,
+            build_id,
+            &image_tag,
+            &format!("{final_log}\n==> Деплой завершён\n"),
+        )
+        .await?;
         Ok(DeployResult {
             build_id,
             instance_id,
@@ -173,22 +188,31 @@ impl Deployer {
         let build = Build::get(&self.db, build_id)
             .await
             .context("loading build")?;
+        let _app_guard = self.operations.app(build.app_id).await;
         let image_tag = build
             .image_tag
             .clone()
             .filter(|_| build.status == "success")
             .ok_or_else(|| anyhow::anyhow!("build #{build_id} has no successful image"))?;
 
-        let app = App::get(&self.db, build.app_id).await.context("loading app")?;
-        let manifest_raw = app
-            .manifest
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("app has no manifest cached; deploy once first"))?;
-        let manifest = Manifest::parse(&manifest_raw).context("parsing cached manifest")?;
+        let app = App::get(&self.db, build.app_id)
+            .await
+            .context("loading app")?;
+        let manifest_raw = build.manifest.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "This legacy build has no manifest snapshot; deploy again before using rollback"
+            )
+        })?;
+        let image_id = build.image_id.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "This legacy build has no immutable image ID; deploy again before using rollback"
+            )
+        })?;
+        let manifest = Manifest::parse(manifest_raw).context("parsing build manifest")?;
 
         info!(app = %app.name, build_id, %image_tag, "rolling back");
         let (instance_id, host, host_port) = self
-            .run_and_route(&app, &manifest, build_id, &image_tag)
+            .run_and_route(&app, &manifest, build_id, image_id)
             .await?;
 
         Ok(DeployResult {
@@ -209,109 +233,93 @@ impl Deployer {
         build_id: i64,
         image_tag: &str,
     ) -> Result<(i64, String, u16)> {
-        // Sync the per-port rows with the manifest: new ports get a default
-        // domain, ports dropped from the manifest lose their route. The synced
-        // rows are the source of truth for protocol and external port below.
-        let ports = manifest.unique_ports();
-        let (port_rows, removed) = AppPort::sync_with_manifest(&self.db, app, &ports)
-            .await
-            .context("syncing app ports")?;
-        for port in removed {
-            let _ = self.caddy.remove_app_port_route(app.id, port).await;
-        }
-
-        // A fixed external port can only be held by one container at a time, so
-        // the old instance must be retired before the new one can bind it (this
-        // costs a short downtime window). With only random localhost ports the
-        // new instance starts alongside the old one (blue-green) and the old
-        // one is retired after.
-        let has_fixed = port_rows.iter().any(|r| r.external_port.is_some());
-        if has_fixed {
-            self.retire_old_instances(app.id, -1).await;
-        }
-        let mut mappings = Vec::with_capacity(port_rows.len());
+        let _configuration_guard = self.operations.configuration.lock().await;
+        // Refresh mutable settings after the build; edits made during compilation
+        // are picked up here rather than overwritten with the old app snapshot.
+        let app = App::get(&self.db, app.id).await?;
+        let port_rows = AppPort::plan(&self.db, &app, &manifest.unique_ports()).await?;
         for row in &port_rows {
-            let (host, external) = match row.external_port {
-                Some(p) => (
-                    u16::try_from(p)
-                        .map_err(|_| anyhow::anyhow!("external_port {p} out of range"))?,
-                    true,
-                ),
-                None => (pick_free_port().context("allocating host port")?, false),
-            };
-            mappings.push(PortMap {
-                container: row.container_port as u16,
-                host,
-                external,
-                protocol: row.protocol.clone(),
-            });
-        }
-        let host_port = mappings[0].host;
-
-        let container_name = format!(
-            "sw-{}-{}",
-            sanitize(&app.name),
-            uuid::Uuid::new_v4().simple()
-        );
-        let running = self
-            .docker
-            .run_container(
-                image_tag,
-                &container_name,
-                manifest,
-                &mappings,
-                app.data_mount(),
-            )
-            .await
-            .context("running container")?;
-        let port_json: std::collections::BTreeMap<i64, i64> = mappings
-            .iter()
-            .map(|m| (m.container as i64, m.host as i64))
-            .collect();
-        let instance_id = Instance::create(
-            &self.db,
-            app.id,
-            build_id,
-            &running.container_id,
-            host_port as i64,
-            &serde_json::to_string(&port_json)?,
-        )
-        .await?;
-        info!(app = %app.name, instance_id, host_port, has_fixed, ports = port_rows.len(), "instance started");
-
-        // Point Caddy at the new instance, one route per TCP port (best-effort
-        // in dev). UDP ports can't go through Caddy — they are reachable only
-        // via their external port, so any stale route is dropped instead. The
-        // pre-multi-port route id is retired so it can't shadow the per-port
-        // routes.
-        let _ = self.caddy.remove_app_route(app.id).await;
-        let mut primary_host = format!("{}.{}", app.domain, self.config.base_domain);
-        for row in &port_rows {
-            if row.protocol == "udp" {
-                let _ = self.caddy.remove_app_port_route(app.id, row.container_port).await;
-                continue;
-            }
-            let Some(&hp) = port_json.get(&row.container_port) else { continue };
             let host = format!("{}.{}", row.domain, self.config.base_domain);
-            if row.idx == 0 {
-                primary_host = host.clone();
+            anyhow::ensure!(
+                !crate::proxy::host_taken(&self.db, &host, -1).await?,
+                "domain '{host}' is reserved by an external Caddy route"
+            );
+        }
+        let old = Instance::list_running_for_app(&self.db, app.id).await?;
+        let has_fixed = port_rows.iter().any(|r| r.external_port.is_some());
+        let mappings: Vec<_> = port_rows
+            .iter()
+            .map(|row| PortMap {
+                container: row.container_port as u16,
+                host: row.external_port.unwrap_or(0) as u16,
+                external: row.external_port.is_some(),
+                protocol: row.protocol.clone(),
+            })
+            .collect();
+        let mut paused = Vec::new();
+        let mut new_container = None;
+        let outcome = async {
+            if has_fixed {
+                for instance in &old {
+                    if let Some(id) = &instance.container_id {
+                        self.docker.stop(id).await?;
+                        paused.push(id.clone());
+                    }
+                }
             }
-            let upstream = format!("127.0.0.1:{hp}");
-            if let Err(e) = self
-                .caddy
-                .sync_app_port_route(app.id, row.container_port, &host, &[upstream])
-                .await
-            {
-                warn!(app = %app.name, port = row.container_port, error = %e, "could not update Caddy route (is Caddy running?)");
+            let container_name = format!("sw-{}-{}", app.id, uuid::Uuid::new_v4().simple());
+            let running = self.docker.run_container(image_tag, &container_name, manifest, &mappings, app.data_mount()).await?;
+            new_container = Some(running.container_id.clone());
+            self.docker.wait_ready(&running.container_id, manifest, &running.ports, std::time::Duration::from_secs(60)).await?;
+            let host_port = *running.ports.get(&port_rows[0].container_port).context("primary port missing")?;
+            let routes: Vec<_> = port_rows.iter().filter(|p| p.protocol == "tcp").map(|p| {
+                CaddyClient::app_port_route(app.id, p.container_port,
+                    &format!("{}.{}", p.domain, self.config.base_domain),
+                    &[format!("127.0.0.1:{}", running.ports[&p.container_port])])
+            }).collect();
+            let mut tx = self.db.begin().await?;
+            AppPort::replace(&mut tx, app.id, &port_rows).await?;
+            sqlx::query("UPDATE apps SET manifest=?, domain=? WHERE id=?")
+                .bind(serde_yaml::to_string(manifest)?).bind(&port_rows[0].domain).bind(app.id).execute(&mut *tx).await?;
+            let instance_id = sqlx::query("INSERT INTO instances(app_id,build_id,container_id,host_port,host_ports,status) VALUES (?,?,?,?,?,'running')")
+                .bind(app.id).bind(build_id).bind(&running.container_id).bind(host_port)
+                .bind(serde_json::to_string(&running.ports)?).execute(&mut *tx).await?.last_insert_rowid();
+            let previous_routes = self.caddy.replace_app_routes(app.id, &routes).await.context("switching Caddy routes")?;
+            if let Err(error) = tx.commit().await {
+                // Keep the candidate alive if compensation fails: Caddy may still
+                // point to it. Report this explicitly for operator recovery.
+                if let Err(restore) = self.caddy.replace_app_routes(app.id, &previous_routes).await {
+                    new_container = None;
+                    anyhow::bail!("database commit failed: {error}; could not restore routes: {restore}; candidate {} retained", running.container_id);
+                }
+                return Err(error.into());
+            }
+            anyhow::Ok((instance_id, format!("{}.{}", port_rows[0].domain, self.config.base_domain), host_port as u16))
+        }.await;
+        match outcome {
+            Ok(result) => {
+                self.retire_old_instances(app.id, result.0).await;
+                Ok(result)
+            }
+            Err(error) => {
+                let mut recovery_errors = Vec::new();
+                if let Some(id) = new_container {
+                    if let Err(e) = self.docker.stop_and_remove(&id).await {
+                        recovery_errors.push(format!("remove candidate {id}: {e}"));
+                    }
+                }
+                for id in paused {
+                    if let Err(e) = self.docker.ensure_running(&id).await {
+                        recovery_errors.push(format!("restart previous {id}: {e}"));
+                    }
+                }
+                if recovery_errors.is_empty() {
+                    Err(error)
+                } else {
+                    Err(error.context(format!("recovery errors: {}", recovery_errors.join("; "))))
+                }
             }
         }
-
-        // With no fixed ports the new instance is already serving — retire the
-        // rest now. Otherwise the old one was retired up front.
-        if !has_fixed {
-            self.retire_old_instances(app.id, instance_id).await;
-        }
-        Ok((instance_id, primary_host, host_port))
     }
 
     /// Reconcile persisted state with reality at startup.
@@ -335,7 +343,11 @@ impl Deployer {
             // edited right away instead of only after the next deploy.
             let mut port_rows = AppPort::list_for_app(&self.db, app.id).await?;
             if port_rows.is_empty() {
-                if let Some(m) = app.manifest.as_deref().and_then(|raw| Manifest::parse(raw).ok()) {
+                if let Some(m) = app
+                    .manifest
+                    .as_deref()
+                    .and_then(|raw| Manifest::parse(raw).ok())
+                {
                     port_rows = AppPort::sync_with_manifest(&self.db, &app, &m.unique_ports())
                         .await?
                         .0;
@@ -380,30 +392,27 @@ impl Deployer {
                 // No manifest cached — fall back to the legacy single route so
                 // the app stays reachable at its primary domain.
                 let host = format!("{}.{}", app.domain, self.config.base_domain);
-                let upstreams: Vec<String> =
-                    upstreams_by_port.into_values().flatten().collect();
+                let upstreams: Vec<String> = upstreams_by_port.into_values().flatten().collect();
                 if let Err(e) = self.caddy.sync_app_route(app.id, &host, &upstreams).await {
                     warn!(app = %app.name, error = %e, "could not re-apply Caddy route on startup");
                 }
                 continue;
             }
-            let _ = self.caddy.remove_app_route(app.id).await;
-            for row in &port_rows {
-                // UDP ports have no Caddy route — external port only.
-                if row.protocol == "udp" {
-                    continue;
-                }
-                let Some(upstreams) = upstreams_by_port.get(&row.container_port) else {
-                    continue;
-                };
-                let host = format!("{}.{}", row.domain, self.config.base_domain);
-                if let Err(e) = self
-                    .caddy
-                    .sync_app_port_route(app.id, row.container_port, &host, upstreams)
-                    .await
-                {
-                    warn!(app = %app.name, port = row.container_port, error = %e, "could not re-apply Caddy route on startup");
-                }
+            let routes: Vec<_> = port_rows
+                .iter()
+                .filter(|p| p.protocol == "tcp")
+                .filter_map(|row| {
+                    let upstreams = upstreams_by_port.get(&row.container_port)?;
+                    Some(CaddyClient::app_port_route(
+                        app.id,
+                        row.container_port,
+                        &format!("{}.{}", row.domain, self.config.base_domain),
+                        upstreams,
+                    ))
+                })
+                .collect();
+            if let Err(e) = self.caddy.replace_app_routes(app.id, &routes).await {
+                warn!(app = %app.name, error = %e, "could not restore app routes");
             }
         }
         Ok(())
@@ -422,6 +431,7 @@ impl Deployer {
             if let Some(cid) = &inst.container_id {
                 if let Err(e) = self.docker.stop_and_remove(cid).await {
                     warn!(instance = inst.id, error = %e, "failed to stop old instance");
+                    continue;
                 }
             }
             let _ = Instance::set_status(&self.db, inst.id, "stopped").await;
@@ -431,11 +441,6 @@ impl Deployer {
 
 /// Clone the app's repo, returning git's combined output for the build log.
 async fn clone_repo(app: &App, work_dir: &Path) -> Result<String> {
-    if work_dir.exists() {
-        tokio::fs::remove_dir_all(work_dir)
-            .await
-            .context("clearing previous clone")?;
-    }
     if let Some(parent) = work_dir.parent() {
         tokio::fs::create_dir_all(parent).await.ok();
     }
@@ -443,6 +448,7 @@ async fn clone_repo(app: &App, work_dir: &Path) -> Result<String> {
     let out = tokio::process::Command::new("git")
         // A private/typo'd URL must fail immediately, not sit waiting for
         // credentials on the daemon's terminal (looked like an endless build).
+        .kill_on_drop(true)
         .env("GIT_TERMINAL_PROMPT", "0")
         .args([
             "clone",
@@ -450,6 +456,7 @@ async fn clone_repo(app: &App, work_dir: &Path) -> Result<String> {
             "1",
             "--branch",
             &app.default_branch,
+            "--",
             &app.repo_url,
         ])
         .arg(work_dir)
@@ -479,19 +486,316 @@ async fn git_head_sha(work_dir: &Path) -> Result<String> {
     Ok(String::from_utf8(out.stdout)?.trim().to_string())
 }
 
-/// Ask the OS for a free TCP port by binding to :0 and releasing it.
-fn pick_free_port() -> Result<u16> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let port = listener.local_addr()?.port();
-    Ok(port)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{self, CaddyMock, DockerMock, Server};
+    use axum::{routing::get, Router};
+    use std::sync::atomic::Ordering;
 
-fn short_len(sha: &str) -> usize {
-    sha.len().min(12)
-}
+    const OLD: &str = "name: app\ndomain: app\nports:\n  - container: 3000\nenv:\n  VERSION: old\nhealthcheck:\n  path: /health\n";
+    const NEW: &str = "name: app\ndomain: app\nports:\n  - container: 8080\nenv:\n  VERSION: new\nhealthcheck:\n  path: /health\n";
 
-fn sanitize(name: &str) -> String {
-    name.chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect()
+    struct Fixture {
+        state: crate::api::AppState,
+        app: App,
+        build: i64,
+        caddy: CaddyMock,
+        docker: DockerMock,
+        _servers: Vec<Server>,
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.state.config.state_dir);
+        }
+    }
+    async fn fixture(fixed: bool) -> Fixture {
+        let ready =
+            test_support::serve(Router::new().route("/health", get(|| async { "ready" }))).await;
+        let docker = DockerMock {
+            port: reqwest::Url::parse(&ready.url).unwrap().port().unwrap(),
+            ..Default::default()
+        };
+        docker.containers.lock().unwrap().insert("old".into(), true);
+        let docker_server = docker.server().await;
+        let caddy = CaddyMock::default();
+        let caddy_server = caddy.server().await;
+        let state = test_support::state(&caddy_server.url, &docker_server.url).await;
+        let app = App::create(
+            &state.db,
+            state.owner_id,
+            "app",
+            "repo",
+            "main",
+            "app",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE apps SET manifest=? WHERE id=?")
+            .bind(OLD)
+            .bind(app.id)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        AppPort::sync_with_manifest(
+            &state.db,
+            &app,
+            &Manifest::parse(OLD).unwrap().unique_ports(),
+        )
+        .await
+        .unwrap();
+        if fixed {
+            AppPort::set_external_port(&state.db, app.id, 3000, Some(9000))
+                .await
+                .unwrap();
+        }
+        let build = Build::create(&state.db, app.id, "sha").await.unwrap();
+        Build::snapshot(&state.db, build, OLD, "sha256:old")
+            .await
+            .unwrap();
+        Build::mark_success(&state.db, build, "old-tag", "old build")
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO instances(app_id,build_id,container_id,host_port,host_ports,status) VALUES (?,?,'old',9000,'{\"3000\":9000}','running')")
+            .bind(app.id).bind(build).execute(&state.db).await.unwrap();
+        state
+            .caddy
+            .sync_app_port_route(app.id, 3000, "app.example.test", &["127.0.0.1:9000".into()])
+            .await
+            .unwrap();
+        Fixture {
+            state,
+            app,
+            build,
+            caddy,
+            docker,
+            _servers: vec![ready, docker_server, caddy_server],
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_start_readiness_or_routing_keeps_previous_deployment() {
+        for fixed in [false, true] {
+            for failure in ["start", "readiness", "caddy"] {
+                let f = fixture(fixed).await;
+                match failure {
+                    "start" => f.docker.fail_start.store(true, Ordering::SeqCst),
+                    "readiness" => f.docker.exit_candidate.store(true, Ordering::SeqCst),
+                    _ => f.caddy.reject.store(true, Ordering::SeqCst),
+                }
+                let before = f.caddy.config.lock().unwrap().clone();
+                // Keep the same primary port in fixed-port cases to exercise stop/restart.
+                let manifest = Manifest::parse(if fixed { OLD } else { NEW }).unwrap();
+                let error = f
+                    .state
+                    .deployer()
+                    .run_and_route(&f.app, &manifest, f.build, "new-image")
+                    .await
+                    .unwrap_err();
+                let detail = format!("{error:#}");
+                let expected = match failure {
+                    "start" => "injected start failure",
+                    "readiness" => "exited before becoming ready",
+                    _ => "injected invalid config",
+                };
+                assert!(detail.contains(expected), "{fixed} {failure}: {detail}");
+                assert_eq!(
+                    f.docker.containers.lock().unwrap().len(),
+                    1,
+                    "candidate leaked: {failure}"
+                );
+                assert_eq!(f.docker.containers.lock().unwrap().get("old"), Some(&true));
+                assert_eq!(
+                    App::get(&f.state.db, f.app.id)
+                        .await
+                        .unwrap()
+                        .manifest
+                        .as_deref(),
+                    Some(OLD)
+                );
+                assert_eq!(
+                    AppPort::list_for_app(&f.state.db, f.app.id).await.unwrap()[0].container_port,
+                    3000
+                );
+                assert_eq!(
+                    Instance::list_running_for_app(&f.state.db, f.app.id)
+                        .await
+                        .unwrap()
+                        .len(),
+                    1
+                );
+                assert_eq!(*f.caddy.config.lock().unwrap(), before);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn successful_switch_commits_ports_and_retires_old_container() {
+        let f = fixture(false).await;
+        let result = f
+            .state
+            .deployer()
+            .run_and_route(
+                &f.app,
+                &Manifest::parse(NEW).unwrap(),
+                f.build,
+                "sha256:new",
+            )
+            .await
+            .unwrap();
+        assert!(!f.docker.containers.lock().unwrap().contains_key("old"));
+        assert_eq!(
+            AppPort::list_for_app(&f.state.db, f.app.id).await.unwrap()[0].container_port,
+            8080
+        );
+        assert_eq!(
+            Instance::list_running_for_app(&f.state.db, f.app.id)
+                .await
+                .unwrap()[0]
+                .id,
+            result.0
+        );
+        let config = f.caddy.config.lock().unwrap().to_string();
+        assert!(config.contains(&format!("swallow-route-{}-8080", f.app.id)));
+        assert!(!config.contains(&format!("swallow-route-{}-3000", f.app.id)));
+    }
+
+    #[tokio::test]
+    async fn rollback_uses_build_manifest_and_image_id_and_rejects_legacy_build() {
+        let f = fixture(false).await;
+        sqlx::query("UPDATE apps SET manifest=? WHERE id=?")
+            .bind(NEW)
+            .bind(f.app.id)
+            .execute(&f.state.db)
+            .await
+            .unwrap();
+        f.state.deployer().rollback(f.build).await.unwrap();
+        let created = f.docker.creates.lock().unwrap()[0].clone();
+        assert_eq!(created["Image"], "sha256:old");
+        assert_eq!(created["Env"], serde_json::json!(["VERSION=old"]));
+        assert!(created["ExposedPorts"].get("3000/tcp").is_some());
+        sqlx::query("UPDATE builds SET manifest=NULL WHERE id=?")
+            .bind(f.build)
+            .execute(&f.state.db)
+            .await
+            .unwrap();
+        assert!(f
+            .state
+            .deployer()
+            .rollback(f.build)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("legacy build"));
+    }
+
+    #[tokio::test]
+    async fn domain_collisions_fail_before_touching_containers_or_routes() {
+        let f = fixture(false).await;
+        App::create(
+            &f.state.db,
+            f.state.owner_id,
+            "other",
+            "repo",
+            "main",
+            "app8080",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let manifest = Manifest::parse(
+            "name: app\ndomain: app\nports:\n - container: 3000\n - container: 8080\n",
+        )
+        .unwrap();
+        assert!(f
+            .state
+            .deployer()
+            .run_and_route(&f.app, &manifest, f.build, "image")
+            .await
+            .is_err());
+        assert!(f.docker.events.lock().unwrap().is_empty());
+        sqlx::query(
+            "INSERT INTO proxy_routes(host, upstream) VALUES ('app.example.test','127.0.0.1:8888')",
+        )
+        .execute(&f.state.db)
+        .await
+        .unwrap();
+        assert!(f
+            .state
+            .deployer()
+            .run_and_route(&f.app, &Manifest::parse(OLD).unwrap(), f.build, "image")
+            .await
+            .is_err());
+        assert!(f.docker.events.lock().unwrap().is_empty());
+    }
+
+    fn repo(f: &Fixture) -> std::path::PathBuf {
+        let path = f.state.config.state_dir.join("source");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("swallow.yaml"), NEW).unwrap();
+        std::fs::write(path.join("Dockerfile"), "FROM scratch\n").unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["add", "."],
+            vec![
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.test",
+                "commit",
+                "-m",
+                "fixture",
+            ],
+        ] {
+            assert!(std::process::Command::new("git")
+                .args(args)
+                .current_dir(&path)
+                .output()
+                .unwrap()
+                .status
+                .success());
+        }
+        path
+    }
+
+    #[tokio::test]
+    async fn failed_build_preserves_live_state_and_repeat_builds_have_distinct_tags() {
+        let f = fixture(false).await;
+        let path = repo(&f);
+        sqlx::query("UPDATE apps SET repo_url=? WHERE id=?")
+            .bind(path.to_str().unwrap())
+            .bind(f.app.id)
+            .execute(&f.state.db)
+            .await
+            .unwrap();
+        let before = f.caddy.config.lock().unwrap().clone();
+        f.docker.fail_build.store(true, Ordering::SeqCst);
+        assert!(f.state.deployer().deploy(f.app.id).await.is_err());
+        assert_eq!(
+            App::get(&f.state.db, f.app.id)
+                .await
+                .unwrap()
+                .manifest
+                .as_deref(),
+            Some(OLD)
+        );
+        assert_eq!(*f.caddy.config.lock().unwrap(), before);
+        assert_eq!(
+            AppPort::list_for_app(&f.state.db, f.app.id).await.unwrap()[0].container_port,
+            3000
+        );
+        f.docker.fail_build.store(false, Ordering::SeqCst);
+        let a = f.state.deployer().deploy(f.app.id).await.unwrap();
+        let b = f.state.deployer().deploy(f.app.id).await.unwrap();
+        assert_ne!(a.image_tag, b.image_tag);
+        let saved = Build::get(&f.state.db, b.build_id).await.unwrap();
+        assert_eq!(saved.manifest.as_deref(), Some(NEW));
+        assert_eq!(
+            saved.image_id.as_deref(),
+            Some("sha256:immutable-test-image")
+        );
+    }
 }

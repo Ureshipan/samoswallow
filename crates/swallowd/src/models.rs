@@ -116,14 +116,6 @@ impl App {
 
     /// Change the app's primary domain label (kept in sync with the primary
     /// port's row in `app_ports`).
-    pub async fn set_domain(db: &SqlitePool, id: i64, domain: &str) -> sqlx::Result<()> {
-        sqlx::query("UPDATE apps SET domain = ? WHERE id = ?")
-            .bind(domain)
-            .bind(id)
-            .execute(db)
-            .await?;
-        Ok(())
-    }
 
     /// Set (or clear, with `None`) the persistent data mount for an app. An
     /// empty `mount_path` falls back to `/data` at run time.
@@ -144,7 +136,11 @@ impl App {
 
     /// Resolved (host, container) bind mount for this app, if configured.
     pub fn data_mount(&self) -> Option<(String, String)> {
-        let host = self.data_dir.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+        let host = self
+            .data_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
         let target = self
             .mount_path
             .as_deref()
@@ -209,78 +205,89 @@ impl AppPort {
     /// possibly user-edited — domain. Returns the resulting rows in manifest
     /// order plus the container ports that were dropped from the manifest (so
     /// the caller can retire their Caddy routes).
+    pub async fn plan(
+        db: &SqlitePool,
+        app: &App,
+        ports: &[crate::manifest::PortSpec],
+    ) -> anyhow::Result<Vec<AppPort>> {
+        let existing = Self::list_for_app(db, app.id).await?;
+        let mut planned: Vec<AppPort> = Vec::new();
+        for (idx, spec) in ports.iter().enumerate() {
+            let port = i64::from(spec.container);
+            let previous = existing.iter().find(|p| p.container_port == port);
+            let domain = previous.map(|p| p.domain.clone()).unwrap_or_else(|| {
+                if idx == 0 {
+                    app.domain.clone()
+                } else {
+                    format!("{}{}", app.domain, port)
+                }
+            });
+            crate::api::validate_subdomain(&domain).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let taken: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM app_ports WHERE domain=? AND app_id!=? \
+                 UNION ALL SELECT 1 FROM apps WHERE domain=? AND id!=?)",
+            )
+            .bind(&domain)
+            .bind(app.id)
+            .bind(&domain)
+            .bind(app.id)
+            .fetch_one(db)
+            .await?;
+            anyhow::ensure!(
+                !taken && !planned.iter().any(|p| p.domain == domain),
+                "domain '{domain}' is already in use; change the app/port domain before deploying"
+            );
+            planned.push(AppPort {
+                app_id: app.id,
+                container_port: port,
+                domain,
+                idx: idx as i64,
+                protocol: spec.protocol.clone(),
+                external_port: previous.map(|p| p.external_port).unwrap_or_else(|| {
+                    if idx == 0 {
+                        app.external_port
+                    } else {
+                        None
+                    }
+                }),
+            });
+        }
+        Ok(planned)
+    }
+
+    pub async fn replace(
+        conn: &mut sqlx::SqliteConnection,
+        app_id: i64,
+        ports: &[AppPort],
+    ) -> sqlx::Result<()> {
+        sqlx::query("DELETE FROM app_ports WHERE app_id=?")
+            .bind(app_id)
+            .execute(&mut *conn)
+            .await?;
+        for p in ports {
+            sqlx::query("INSERT INTO app_ports(app_id,container_port,domain,idx,protocol,external_port) VALUES (?,?,?,?,?,?)")
+                .bind(app_id).bind(p.container_port).bind(&p.domain).bind(p.idx).bind(&p.protocol).bind(p.external_port)
+                .execute(&mut *conn).await?;
+        }
+        Ok(())
+    }
+
     pub async fn sync_with_manifest(
         db: &SqlitePool,
         app: &App,
         ports: &[crate::manifest::PortSpec],
-    ) -> sqlx::Result<(Vec<AppPort>, Vec<i64>)> {
-        let existing = Self::list_for_app(db, app.id).await?;
-
-        for (i, spec) in ports.iter().enumerate() {
-            let port = spec.container as i64;
-            if existing.iter().any(|p| p.container_port == port) {
-                sqlx::query(
-                    "UPDATE app_ports SET idx = ?, protocol = ? \
-                     WHERE app_id = ? AND container_port = ?",
-                )
-                .bind(i as i64)
-                .bind(&spec.protocol)
-                .bind(app.id)
-                .bind(port)
-                .execute(db)
-                .await?;
-            } else {
-                let domain = if i == 0 {
-                    app.domain.clone()
-                } else {
-                    format!("{}{}", app.domain, port)
-                };
-                // Seed the primary row's external port from the legacy
-                // app-level setting so pre-per-port apps keep their binding.
-                let external = if i == 0 { app.external_port } else { None };
-                sqlx::query(
-                    "INSERT INTO app_ports (app_id, container_port, domain, idx, protocol, external_port) \
-                     VALUES (?, ?, ?, ?, ?, ?)",
-                )
-                .bind(app.id)
-                .bind(port)
-                .bind(&domain)
-                .bind(i as i64)
-                .bind(&spec.protocol)
-                .bind(external)
-                .execute(db)
-                .await?;
-            }
-        }
-
-        let mut removed = Vec::new();
-        for old in &existing {
-            if !ports.iter().any(|p| p.container as i64 == old.container_port) {
-                sqlx::query("DELETE FROM app_ports WHERE app_id = ? AND container_port = ?")
-                    .bind(app.id)
-                    .bind(old.container_port)
-                    .execute(db)
-                    .await?;
-                removed.push(old.container_port);
-            }
-        }
-
-        Ok((Self::list_for_app(db, app.id).await?, removed))
-    }
-
-    pub async fn set_domain(
-        db: &SqlitePool,
-        app_id: i64,
-        container_port: i64,
-        domain: &str,
-    ) -> sqlx::Result<()> {
-        sqlx::query("UPDATE app_ports SET domain = ? WHERE app_id = ? AND container_port = ?")
-            .bind(domain)
-            .bind(app_id)
-            .bind(container_port)
-            .execute(db)
-            .await?;
-        Ok(())
+    ) -> anyhow::Result<(Vec<AppPort>, Vec<i64>)> {
+        let old = Self::list_for_app(db, app.id).await?;
+        let planned = Self::plan(db, app, ports).await?;
+        let removed = old
+            .iter()
+            .filter(|p| !planned.iter().any(|n| n.container_port == p.container_port))
+            .map(|p| p.container_port)
+            .collect();
+        let mut tx = db.begin().await?;
+        Self::replace(&mut tx, app.id, &planned).await?;
+        tx.commit().await?;
+        Ok((planned, removed))
     }
 
     /// Set (or clear, with `None`) the fixed external port of one container
@@ -356,6 +363,8 @@ pub struct Build {
     pub app_id: i64,
     pub commit_sha: String,
     pub image_tag: Option<String>,
+    pub image_id: Option<String>,
+    pub manifest: Option<String>,
     pub status: String,
     pub logs: Option<String>,
     pub created_at: String,
@@ -363,15 +372,32 @@ pub struct Build {
 }
 
 impl Build {
+    pub async fn snapshot(
+        db: &SqlitePool,
+        id: i64,
+        manifest: &str,
+        image_id: &str,
+    ) -> sqlx::Result<()> {
+        sqlx::query("UPDATE builds SET manifest=?, image_id=? WHERE id=?")
+            .bind(manifest)
+            .bind(image_id)
+            .bind(id)
+            .execute(db)
+            .await?;
+        Ok(())
+    }
+
     pub async fn create(db: &SqlitePool, app_id: i64, commit_sha: &str) -> sqlx::Result<i64> {
-        Ok(sqlx::query(
-            "INSERT INTO builds (app_id, commit_sha, status) VALUES (?, ?, 'building')",
+        Ok(
+            sqlx::query(
+                "INSERT INTO builds (app_id, commit_sha, status) VALUES (?, ?, 'building')",
+            )
+            .bind(app_id)
+            .bind(commit_sha)
+            .execute(db)
+            .await?
+            .last_insert_rowid(),
         )
-        .bind(app_id)
-        .bind(commit_sha)
-        .execute(db)
-        .await?
-        .last_insert_rowid())
     }
 
     pub async fn mark_success(
@@ -439,7 +465,7 @@ impl Build {
 
     pub async fn list(db: &SqlitePool, app_id: i64) -> sqlx::Result<Vec<Build>> {
         sqlx::query_as::<_, Build>(
-            "SELECT id, app_id, commit_sha, image_tag, status, logs, created_at, finished_at \
+            "SELECT id, app_id, commit_sha, image_tag, image_id, manifest, status, logs, created_at, finished_at \
              FROM builds WHERE app_id=? ORDER BY created_at DESC, id DESC",
         )
         .bind(app_id)
@@ -449,7 +475,7 @@ impl Build {
 
     pub async fn get(db: &SqlitePool, id: i64) -> sqlx::Result<Build> {
         sqlx::query_as::<_, Build>(
-            "SELECT id, app_id, commit_sha, image_tag, status, logs, created_at, finished_at \
+            "SELECT id, app_id, commit_sha, image_tag, image_id, manifest, status, logs, created_at, finished_at \
              FROM builds WHERE id=?",
         )
         .bind(id)
@@ -476,36 +502,12 @@ pub struct Instance {
 }
 
 impl Instance {
-    pub async fn create(
-        db: &SqlitePool,
-        app_id: i64,
-        build_id: i64,
-        container_id: &str,
-        host_port: i64,
-        host_ports: &str,
-    ) -> sqlx::Result<i64> {
-        Ok(sqlx::query(
-            "INSERT INTO instances (app_id, build_id, container_id, host_port, host_ports, status) \
-             VALUES (?, ?, ?, ?, ?, 'running')",
-        )
-        .bind(app_id)
-        .bind(build_id)
-        .bind(container_id)
-        .bind(host_port)
-        .bind(host_ports)
-        .execute(db)
-        .await?
-        .last_insert_rowid())
-    }
-
     /// The container port -> host port map of this instance. Falls back to
     /// mapping `fallback_container_port` to the legacy single `host_port` for
     /// rows created before multi-port support.
     pub fn port_map(&self, fallback_container_port: i64) -> std::collections::BTreeMap<i64, i64> {
         if let Some(raw) = &self.host_ports {
-            if let Ok(map) =
-                serde_json::from_str::<std::collections::BTreeMap<i64, i64>>(raw)
-            {
+            if let Ok(map) = serde_json::from_str::<std::collections::BTreeMap<i64, i64>>(raw) {
                 return map;
             }
         }
@@ -640,14 +642,6 @@ impl Metric {
 }
 
 /// Set the cached manifest YAML on an app.
-pub async fn set_app_manifest(db: &SqlitePool, app_id: i64, manifest: &str) -> sqlx::Result<()> {
-    sqlx::query("UPDATE apps SET manifest=? WHERE id=?")
-        .bind(manifest)
-        .bind(app_id)
-        .execute(db)
-        .await?;
-    Ok(())
-}
 
 /// Fetch a user's stored password hash by id.
 pub async fn user_password_hash(db: &SqlitePool, user_id: i64) -> sqlx::Result<String> {

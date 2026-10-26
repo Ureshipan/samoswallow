@@ -1,29 +1,28 @@
-use anyhow::{Context, Result};
-use serde_json::json;
+use std::sync::Arc;
 
-/// Client for Caddy's Admin API. Routes are managed per-app via Caddy `@id`s,
-/// so they can be replaced idempotently on every deploy.
+use anyhow::{Context, Result};
+use serde_json::{json, Value};
+use tokio::sync::Mutex;
+
 #[derive(Clone)]
 pub struct CaddyClient {
     admin_url: String,
     http: reqwest::Client,
+    writes: Arc<Mutex<()>>,
 }
 
 impl CaddyClient {
     pub fn new(admin_url: impl Into<String>) -> Self {
-        // Short timeout so a down/unreachable Caddy fails fast instead of
-        // stalling deploys or the status check.
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(2))
-            .build()
-            .unwrap_or_default();
         Self {
             admin_url: admin_url.into(),
-            http,
+            http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .expect("HTTP client"),
+            writes: Arc::new(Mutex::new(())),
         }
     }
 
-    /// Whether Caddy's Admin API is reachable (used for the UI status badge).
     pub async fn is_online(&self) -> bool {
         self.http
             .get(format!("{}/config/", self.admin_url))
@@ -33,172 +32,319 @@ impl CaddyClient {
             .unwrap_or(false)
     }
 
-    /// Legacy single-route id, kept so routes created before multi-port
-    /// support can still be found and cleaned up.
-    fn route_id(app_id: i64) -> String {
-        format!("swallow-route-{app_id}")
-    }
-
-    /// Route id for one container port of an app — each port gets its own
-    /// host match and thus its own route.
-    fn port_route_id(app_id: i64, container_port: i64) -> String {
-        format!("swallow-route-{app_id}-{container_port}")
-    }
-
-    /// Caddy `@id` for samoswallow's own control-plane (web UI / API) route.
-    const SELF_ROUTE_ID: &'static str = "swallow-self";
-
-    /// Ensure the base HTTP server exists (idempotent). Creates an empty
-    /// `srv0` listening on :80 and :443 with an `@id`'d routes array. Safe to
-    /// call on startup and before every route upsert.
-    pub async fn ensure_bootstrap(&self) -> Result<()> {
-        let url = format!("{}/config/apps/http/servers/srv0", self.admin_url);
-        let existing = self.http.get(&url).send().await?;
-        if existing.status().is_success() {
-            let body = existing.text().await.unwrap_or_default();
-            if body.trim() != "null" && !body.trim().is_empty() {
-                // srv0 already exists (e.g. Caddy resumed prior routes). Don't
-                // POST /load — that replaces the whole config and would drop the
-                // live routes. Just reconcile the protocol set so the h3 fix
-                // self-heals across upgrades/restarts (PUT touches only this
-                // field, leaving routes intact).
-                let _ = self
-                    .http
-                    .put(format!("{url}/protocols"))
-                    .json(&json!(["h1", "h2"]))
-                    .send()
-                    .await;
-                return Ok(());
+    /// Caddy applies each config write atomically. Read-modify-write with ETag
+    /// preserves other apps and rejects concurrent edits, including other clients.
+    async fn edit_routes(&self, prefix: &str, replacements: &[Value]) -> Result<Vec<Value>> {
+        let _guard = self.writes.lock().await;
+        for _ in 0..5 {
+            let response = self
+                .http
+                .get(format!("{}/config/", self.admin_url))
+                .send()
+                .await?
+                .error_for_status()?;
+            let etag = response.headers().get(reqwest::header::ETAG).cloned();
+            let mut config: Value = response.json().await?;
+            if config.is_null() {
+                config = json!({});
             }
+            // Only create missing structure; preserve TLS, logging and other servers.
+            if config.pointer("/apps/http/servers/srv0").is_none() {
+                config["apps"]["http"]["servers"]["srv0"] = json!({
+                    "listen": [":80", ":443"], "protocols": ["h1", "h2"], "routes": []
+                });
+            }
+            let server = &mut config["apps"]["http"]["servers"]["srv0"];
+            // Keep the established h1/h2 setting when upgrading an existing
+            // Caddy config; h3's UDP listener prevents some hot reloads.
+            server["protocols"] = json!(["h1", "h2"]);
+            if server.get("routes").is_none() {
+                server["routes"] = json!([]);
+            }
+            let routes = server["routes"]
+                .as_array_mut()
+                .context("Caddy routes must be an array")?;
+            let belongs = |r: &Value| {
+                !prefix.is_empty()
+                    && r["@id"].as_str().is_some_and(|id| {
+                        id == prefix || id.strip_prefix(prefix).is_some_and(|s| s.starts_with('-'))
+                    })
+            };
+            let old = routes.iter().filter(|r| belongs(r)).cloned().collect();
+            routes.retain(|r| !belongs(r));
+            routes.extend_from_slice(replacements);
+            let mut request = self
+                .http
+                .post(format!("{}/config/", self.admin_url))
+                .json(&config);
+            if let Some(etag) = etag {
+                request = request.header(reqwest::header::IF_MATCH, etag);
+            }
+            let response = request
+                .send()
+                .await
+                .context("applying Caddy configuration")?;
+            if response.status() == reqwest::StatusCode::PRECONDITION_FAILED {
+                continue;
+            }
+            let status = response.status();
+            anyhow::ensure!(
+                status.is_success(),
+                "Caddy rejected configuration: {status}: {}",
+                response.text().await.unwrap_or_default()
+            );
+            return Ok(old);
         }
+        anyhow::bail!("Caddy configuration changed concurrently; retry the operation")
+    }
 
-        // When Caddy has no config yet its `/config` tree is `null`, so we can't
-        // POST/PUT into a sub-path that doesn't exist. The canonical way to set a
-        // whole config from scratch is `POST /load`. samoswallow owns this Caddy
-        // instance, so replacing the root is fine.
-        // Pin protocols to HTTP/1.1 + HTTP/2 (no HTTP/3). HTTP/3 adds a UDP :443
-        // QUIC listener that Caddy fails to rebind on graceful config reloads
-        // ("listen udp :443: bind: address already in use"), which made every
-        // route upsert after the first 500. TCP listeners reuse cleanly, so
-        // dropping h3 keeps route changes hot-reloadable.
-        let config = json!({
-            "apps": {
-                "http": {
-                    "servers": {
-                        "srv0": {
-                            "listen": [":80", ":443"],
-                            "protocols": ["h1", "h2"],
-                            "routes": []
-                        }
-                    }
-                }
-            }
-        });
-        let resp = self
-            .http
-            .post(format!("{}/load", self.admin_url))
-            .json(&config)
-            .send()
-            .await
-            .context("bootstrapping caddy config")?;
-        let status = resp.status();
-        anyhow::ensure!(
-            status.is_success(),
-            "caddy bootstrap failed: {status}: {}",
-            resp.text().await.unwrap_or_default()
-        );
+    pub async fn ensure_bootstrap(&self) -> Result<()> {
+        self.edit_routes("", &[]).await?;
         Ok(())
     }
 
-    /// Create or replace the route for an app (legacy single-port form):
-    /// `host` -> reverse_proxy to the given upstream `host:port` dials.
-    pub async fn sync_app_route(&self, app_id: i64, host: &str, upstreams: &[String]) -> Result<()> {
-        self.upsert_route(&Self::route_id(app_id), host, upstreams)
+    pub fn route(id: String, host: &str, upstreams: &[String]) -> Value {
+        let tls = upstreams.first().is_some_and(|u| u.starts_with("https://"));
+        let mut proxy = json!({"handler": "reverse_proxy", "upstreams": upstreams.iter()
+            .map(|u| json!({"dial": u.strip_prefix("https://").unwrap_or(u)})).collect::<Vec<_>>()});
+        if tls {
+            proxy["transport"] = json!({"protocol": "http", "tls": {}});
+            proxy["headers"] =
+                json!({"request": {"set": {"Host": ["{http.reverse_proxy.upstream.hostport}"]}}});
+        }
+        json!({"@id": id, "match": [{"host": [host]}], "handle": [proxy]})
+    }
+
+    pub fn app_port_route(app_id: i64, port: i64, host: &str, upstreams: &[String]) -> Value {
+        Self::route(format!("swallow-route-{app_id}-{port}"), host, upstreams)
+    }
+
+    pub async fn replace_app_routes(&self, app_id: i64, routes: &[Value]) -> Result<Vec<Value>> {
+        self.edit_routes(&format!("swallow-route-{app_id}"), routes)
             .await
     }
 
-    /// Create or replace the route for one container port of an app:
-    /// `host` -> reverse_proxy to the given upstream `host:port` dials.
-    pub async fn sync_app_port_route(
+    pub async fn sync_app_route(
         &self,
         app_id: i64,
-        container_port: i64,
         host: &str,
         upstreams: &[String],
     ) -> Result<()> {
-        self.upsert_route(&Self::port_route_id(app_id, container_port), host, upstreams)
-            .await
-    }
-
-    /// Remove the route of one container port (used when a port disappears
-    /// from the manifest). Best-effort.
-    pub async fn remove_app_port_route(&self, app_id: i64, container_port: i64) -> Result<()> {
-        let _ = self
-            .http
-            .delete(format!(
-                "{}/id/{}",
-                self.admin_url,
-                Self::port_route_id(app_id, container_port)
-            ))
-            .send()
-            .await;
+        let id = format!("swallow-route-{app_id}");
+        self.edit_routes(&id, &[Self::route(id.clone(), host, upstreams)])
+            .await?;
         Ok(())
     }
 
-    /// Route samoswallow's own web UI / API: `host` -> reverse_proxy to the
-    /// daemon itself, so the control plane is reachable by subdomain without a
-    /// port. The `upstream` must point at the address from `SWALLOW_LISTEN`.
-    pub async fn sync_self_route(&self, host: &str, upstream: &str) -> Result<()> {
-        self.upsert_route(Self::SELF_ROUTE_ID, host, &[upstream.to_string()])
-            .await
-    }
-
-    /// Idempotently upsert a host -> reverse_proxy route under the given `@id`.
-    async fn upsert_route(&self, id: &str, host: &str, upstreams: &[String]) -> Result<()> {
-        self.ensure_bootstrap().await?;
-
-        // Remove any existing route with this id (ignore 404).
-        let _ = self
-            .http
-            .delete(format!("{}/id/{}", self.admin_url, id))
-            .send()
-            .await;
-
-        let route = json!({
-            "@id": id,
-            "match": [{ "host": [host] }],
-            "handle": [{
-                "handler": "reverse_proxy",
-                "upstreams": upstreams.iter().map(|u| json!({ "dial": u })).collect::<Vec<_>>()
-            }]
-        });
-
-        let resp = self
-            .http
-            .post(format!(
-                "{}/config/apps/http/servers/srv0/routes",
-                self.admin_url
-            ))
-            .json(&route)
-            .send()
-            .await
-            .context("posting caddy route")?;
-        let status = resp.status();
-        anyhow::ensure!(
-            status.is_success(),
-            "caddy route upsert failed: {status}: {}",
-            resp.text().await.unwrap_or_default()
-        );
+    pub async fn sync_app_port_route(
+        &self,
+        app_id: i64,
+        port: i64,
+        host: &str,
+        upstreams: &[String],
+    ) -> Result<()> {
+        let id = format!("swallow-route-{app_id}-{port}");
+        self.edit_routes(&id, &[Self::route(id.clone(), host, upstreams)])
+            .await?;
         Ok(())
     }
 
-    /// Remove an app's route (used on app delete). Best-effort.
+    pub async fn remove_app_port_route(&self, app_id: i64, port: i64) -> Result<()> {
+        self.edit_routes(&format!("swallow-route-{app_id}-{port}"), &[])
+            .await?;
+        Ok(())
+    }
+
     pub async fn remove_app_route(&self, app_id: i64) -> Result<()> {
-        let _ = self
-            .http
-            .delete(format!("{}/id/{}", self.admin_url, Self::route_id(app_id)))
-            .send()
-            .await;
+        self.replace_app_routes(app_id, &[]).await?;
         Ok(())
+    }
+
+    pub async fn sync_self_route(&self, host: &str, upstream: &str) -> Result<()> {
+        self.edit_routes(
+            "swallow-self",
+            &[Self::route("swallow-self".into(), host, &[upstream.into()])],
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn replace_manual_routes(
+        &self,
+        routes: &[crate::proxy::ProxyRoute],
+    ) -> Result<Vec<Value>> {
+        let routes: Vec<_> = routes
+            .iter()
+            .map(|r| {
+                Self::route(
+                    format!("swallow-manual-{}", r.id),
+                    &r.host,
+                    &[r.upstream.clone()],
+                )
+            })
+            .collect();
+        self.edit_routes("swallow-manual", &routes).await
+    }
+
+    pub async fn restore_manual_routes(&self, routes: &[Value]) -> Result<()> {
+        self.edit_routes("swallow-manual", routes).await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::CaddyMock;
+    use std::sync::atomic::Ordering;
+
+    #[tokio::test]
+    async fn atomic_replace_preserves_other_apps_manual_routes_and_config() {
+        let mock = CaddyMock::default();
+        *mock.config.lock().unwrap() = json!({"logging": {"logs": {}}, "apps": {"http": {"servers": {"srv0": {
+            "listen": [":8181"], "routes": [
+                {"@id":"swallow-route-1-80"}, {"@id":"swallow-route-10-80"},
+                {"@id":"swallow-manual-1"}, {"@id":"swallow-self"}
+            ]
+        }}}}});
+        let server = mock.server().await;
+        let client = CaddyClient::new(&server.url);
+        mock.conflict_once.store(true, Ordering::SeqCst);
+        client
+            .replace_app_routes(
+                1,
+                &[CaddyClient::app_port_route(
+                    1,
+                    8080,
+                    "app.test",
+                    &["127.0.0.1:9000".into()],
+                )],
+            )
+            .await
+            .unwrap();
+        let config = mock.config.lock().unwrap().clone();
+        assert_eq!(
+            config["apps"]["http"]["servers"]["srv0"]["listen"],
+            json!([":8181"])
+        );
+        let routes = config
+            .pointer("/apps/http/servers/srv0/routes")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(routes.len(), 4);
+        assert!(routes.iter().any(|r| r["@id"] == "swallow-route-10-80"));
+        assert!(routes.iter().any(|r| r["@id"] == "swallow-manual-1"));
+        mock.reject.store(true, Ordering::SeqCst);
+        assert!(client.replace_app_routes(1, &[]).await.is_err());
+        assert_eq!(*mock.config.lock().unwrap(), config);
+    }
+
+    #[tokio::test]
+    async fn concurrent_updates_preserve_both_routes() {
+        let mock = CaddyMock::default();
+        let server = mock.server().await;
+        let client = CaddyClient::new(&server.url);
+        let upstreams = ["127.0.0.1:8081".into()];
+        let (a, b) = tokio::join!(
+            client.sync_self_route("panel.test", "127.0.0.1:8080"),
+            client.sync_app_port_route(2, 80, "app.test", &upstreams)
+        );
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(
+            mock.config
+                .lock()
+                .unwrap()
+                .pointer("/apps/http/servers/srv0/routes")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+}
+
+#[cfg(test)]
+mod real_caddy_tests {
+    use super::*;
+    use crate::test_support;
+    use axum::{routing::get, Router};
+
+    /// Run explicitly on hosts with Caddy installed. Uses isolated high ports,
+    /// its own config/state directory, and never touches the installed service.
+    #[tokio::test]
+    #[ignore = "requires the caddy binary and local socket access"]
+    async fn real_caddy_routes_and_rejects_invalid_switch_atomically() {
+        let backend =
+            test_support::serve(Router::new().route("/", get(|| async { "compose backend" })))
+                .await;
+        let admin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let admin_addr = admin.local_addr().unwrap();
+        let listen_addr = listen.local_addr().unwrap();
+        let dir = std::env::temp_dir().join(format!("swallow-caddy-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = json!({
+            "admin": {"listen": admin_addr.to_string()},
+            "apps": {"http": {"servers": {"srv0": {
+                "listen": [listen_addr.to_string()], "automatic_https": {"disable": true}, "routes": []
+            }}}}
+        });
+        let path = dir.join("config.json");
+        std::fs::write(&path, config.to_string()).unwrap();
+        drop(admin);
+        drop(listen);
+        let mut child = tokio::process::Command::new("caddy")
+            .args(["run", "--config"])
+            .arg(&path)
+            .env("XDG_DATA_HOME", dir.join("data"))
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .kill_on_drop(true)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("caddy must be installed");
+        let client = CaddyClient::new(format!("http://{admin_addr}"));
+        for _ in 0..100 {
+            if client.is_online().await {
+                break;
+            }
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "Caddy exited during startup"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let route = crate::proxy::ProxyRoute {
+            id: 1,
+            host: "compose.example.test".into(),
+            upstream: backend.url.trim_start_matches("http://").into(),
+        };
+        client.replace_manual_routes(&[route]).await.unwrap();
+        let http = reqwest::Client::new();
+        let request = || {
+            http.get(format!("http://{listen_addr}/"))
+                .header("Host", "compose.example.test")
+        };
+        assert_eq!(
+            request().send().await.unwrap().text().await.unwrap(),
+            "compose backend"
+        );
+        // Invalid app switch cannot destroy the independently configured route.
+        assert!(client.replace_app_routes(1, &[json!({"@id":"swallow-route-1-80", "handle":[{"handler":"nonexistent_test_handler"}]})]).await.is_err());
+        assert_eq!(
+            request().send().await.unwrap().text().await.unwrap(),
+            "compose backend"
+        );
+        client.replace_manual_routes(&[]).await.unwrap();
+        assert_ne!(
+            request().send().await.unwrap().text().await.unwrap(),
+            "compose backend"
+        );
+        child.kill().await.unwrap();
+        child.wait().await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

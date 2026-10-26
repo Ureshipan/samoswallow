@@ -15,6 +15,7 @@ use crate::models::{App, AppPort, Build, Instance};
 /// Shared application state handed to every request handler.
 #[derive(Clone)]
 pub struct AppState {
+    pub operations: crate::operations::Operations,
     pub db: SqlitePool,
     pub config: Config,
     pub docker: DockerEngine,
@@ -27,6 +28,7 @@ pub struct AppState {
 impl AppState {
     pub fn deployer(&self) -> Deployer {
         Deployer {
+            operations: self.operations.clone(),
             db: self.db.clone(),
             docker: self.docker.clone(),
             caddy: self.caddy.clone(),
@@ -44,7 +46,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/apps/{id}", get(get_app).delete(delete_app))
         .route("/api/apps/{id}/settings", post(update_app_settings))
         .route("/api/apps/{id}/ports", get(list_app_ports))
-        .route("/api/apps/{id}/ports/{port}/domain", post(update_port_domain))
+        .route(
+            "/api/apps/{id}/ports/{port}/domain",
+            post(update_port_domain),
+        )
         .route(
             "/api/apps/{id}/ports/{port}/external",
             post(update_port_external),
@@ -134,6 +139,7 @@ async fn create_app(
     State(state): State<AppState>,
     Json(body): Json<CreateApp>,
 ) -> ApiResult<(StatusCode, Json<App>)> {
+    let _configuration_guard = state.operations.configuration.lock().await;
     if body.name.trim().is_empty() {
         return Err(ApiError::BadRequest("name is required".into()));
     }
@@ -145,6 +151,17 @@ async fn create_app(
         return Err(ApiError::BadRequest(format!(
             "domain '{domain}' is already in use"
         )));
+    }
+    if crate::proxy::host_taken(
+        &state.db,
+        &format!("{domain}.{}", state.config.base_domain),
+        -1,
+    )
+    .await?
+    {
+        return Err(ApiError::BadRequest(
+            "domain is reserved by an external Caddy route".into(),
+        ));
     }
     let (data_dir, mount_path) =
         validate_data_mount(body.data_dir.as_deref(), body.mount_path.as_deref())?;
@@ -178,6 +195,7 @@ async fn update_app_settings(
     Path(id): Path<i64>,
     Json(body): Json<UpdateSettings>,
 ) -> ApiResult<Json<App>> {
+    let _configuration_guard = state.operations.configuration.lock().await;
     App::get(&state.db, id).await?;
     let (data_dir, mount_path) =
         validate_data_mount(body.data_dir.as_deref(), body.mount_path.as_deref())?;
@@ -260,6 +278,7 @@ pub(crate) async fn set_port_external(
     container_port: i64,
     external_port: Option<i64>,
 ) -> Result<AppPort, ApiError> {
+    let _configuration_guard = state.operations.configuration.lock().await;
     App::get(&state.db, app_id).await?;
     AppPort::get(&state.db, app_id, container_port)
         .await?
@@ -312,6 +331,7 @@ pub(crate) async fn set_port_domain(
     container_port: i64,
     domain: &str,
 ) -> Result<AppPort, ApiError> {
+    let _configuration_guard = state.operations.configuration.lock().await;
     App::get(&state.db, app_id).await?;
     let row = AppPort::get(&state.db, app_id, container_port)
         .await?
@@ -324,13 +344,18 @@ pub(crate) async fn set_port_domain(
         )));
     }
 
-    AppPort::set_domain(&state.db, app_id, container_port, &label).await?;
-    if row.idx == 0 {
-        App::set_domain(&state.db, app_id, &label).await?;
+    if crate::proxy::host_taken(
+        &state.db,
+        &format!("{label}.{}", state.config.base_domain),
+        -1,
+    )
+    .await?
+    {
+        return Err(ApiError::BadRequest(
+            "domain is reserved by an external Caddy route".into(),
+        ));
     }
-
-    // Re-point the live route: same route id, new host match. Best-effort —
-    // the next deploy/reconcile applies it anyway.
+    // Gather live upstreams before starting the write transaction.
     let primary_port = AppPort::list_for_app(&state.db, app_id)
         .await?
         .first()
@@ -344,12 +369,43 @@ pub(crate) async fn set_port_domain(
             }
         }
     }
-    if !upstreams.is_empty() {
+    let mut tx = state.db.begin().await?;
+    sqlx::query("UPDATE app_ports SET domain=? WHERE app_id=? AND container_port=?")
+        .bind(&label)
+        .bind(app_id)
+        .bind(container_port)
+        .execute(&mut *tx)
+        .await?;
+    if row.idx == 0 {
+        sqlx::query("UPDATE apps SET domain=? WHERE id=?")
+            .bind(&label)
+            .bind(app_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    if row.protocol == "tcp" && !upstreams.is_empty() {
         let host = format!("{label}.{}", state.config.base_domain);
-        let _ = state
+        state
             .caddy
             .sync_app_port_route(app_id, container_port, &host, &upstreams)
-            .await;
+            .await
+            .map_err(ApiError::Internal)?;
+    }
+    if let Err(error) = tx.commit().await {
+        if row.protocol == "tcp" && !upstreams.is_empty() {
+            state
+                .caddy
+                .sync_app_port_route(
+                    app_id,
+                    container_port,
+                    &format!("{}.{}", row.domain, state.config.base_domain),
+                    &upstreams,
+                )
+                .await
+                .map_err(ApiError::Internal)?;
+        }
+        return Err(error.into());
     }
 
     AppPort::get(&state.db, app_id, container_port)
@@ -370,6 +426,8 @@ pub(crate) fn validate_external_port(port: Option<i64>) -> Result<Option<i64>, A
 }
 
 async fn delete_app(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult<StatusCode> {
+    let _app_guard = state.operations.app(id).await;
+    let _configuration_guard = state.operations.configuration.lock().await;
     // Stop any running instances and drop the Caddy routes before deleting.
     if let Ok(instances) = Instance::list_running_for_app(&state.db, id).await {
         for inst in instances {
@@ -380,7 +438,10 @@ async fn delete_app(State(state): State<AppState>, Path(id): Path<i64>) -> ApiRe
     }
     if let Ok(ports) = AppPort::list_for_app(&state.db, id).await {
         for p in ports {
-            let _ = state.caddy.remove_app_port_route(id, p.container_port).await;
+            let _ = state
+                .caddy
+                .remove_app_port_route(id, p.container_port)
+                .await;
         }
     }
     let _ = state.caddy.remove_app_route(id).await;
@@ -439,16 +500,27 @@ async fn restart_instance(
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
     let inst = Instance::get(&state.db, id).await?;
+    let _app_guard = state.operations.app(inst.app_id).await;
+    let _configuration_guard = state.operations.configuration.lock().await;
     let cid = inst
         .container_id
         .ok_or_else(|| ApiError::BadRequest("instance has no container".into()))?;
-    state.docker.restart(&cid).await.map_err(ApiError::Internal)?;
+    state
+        .docker
+        .restart(&cid)
+        .await
+        .map_err(ApiError::Internal)?;
     Instance::set_status(&state.db, id, "running").await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn stop_instance(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult<StatusCode> {
+async fn stop_instance(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<StatusCode> {
     let inst = Instance::get(&state.db, id).await?;
+    let _app_guard = state.operations.app(inst.app_id).await;
+    let _configuration_guard = state.operations.configuration.lock().await;
     if let Some(cid) = &inst.container_id {
         state
             .docker

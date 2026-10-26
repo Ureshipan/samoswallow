@@ -1,7 +1,7 @@
 [Unit]
 Description=samoswallow daemon
-After=network-online.target docker.service
-Wants=network-online.target
+After=network-online.target docker.service swallow-caddy.service
+Wants=network-online.target swallow-caddy.service
 Requires=docker.service
 
 [Service]

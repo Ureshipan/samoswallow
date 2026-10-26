@@ -91,6 +91,10 @@ pub enum ManifestError {
     NoPorts,
     #[error("port {0}: protocol must be 'tcp' or 'udp', got '{1}'")]
     BadProtocol(u16, String),
+    #[error("container port must be nonzero and may only use one protocol")]
+    BadPort,
+    #[error("healthcheck requires an absolute HTTP path and a primary TCP port")]
+    BadHealthcheck,
 }
 
 impl Manifest {
@@ -114,7 +118,24 @@ impl Manifest {
         if self.ports.is_empty() {
             return Err(ManifestError::NoPorts);
         }
+        if let Some(check) = &self.healthcheck {
+            if !check.path.starts_with('/')
+                || check.path.starts_with("//")
+                || check.path.chars().any(char::is_control)
+                || self.ports[0].protocol != "tcp"
+            {
+                return Err(ManifestError::BadHealthcheck);
+            }
+        }
         for p in &self.ports {
+            if p.container == 0
+                || self
+                    .ports
+                    .iter()
+                    .any(|other| other.container == p.container && other.protocol != p.protocol)
+            {
+                return Err(ManifestError::BadPort);
+            }
             if p.protocol != "tcp" && p.protocol != "udp" {
                 return Err(ManifestError::BadProtocol(p.container, p.protocol.clone()));
             }
@@ -159,7 +180,10 @@ scale:
         let m = Manifest::parse(yaml).unwrap();
         assert_eq!(m.name, "my-app");
         assert_eq!(
-            m.unique_ports().iter().map(|p| p.container).collect::<Vec<_>>(),
+            m.unique_ports()
+                .iter()
+                .map(|p| p.container)
+                .collect::<Vec<_>>(),
             vec![3000]
         );
         assert_eq!(m.unique_ports()[0].protocol, "tcp");
@@ -192,7 +216,10 @@ ports:
 "#;
         let m = Manifest::parse(yaml).unwrap();
         assert_eq!(
-            m.unique_ports().iter().map(|p| p.container).collect::<Vec<_>>(),
+            m.unique_ports()
+                .iter()
+                .map(|p| p.container)
+                .collect::<Vec<_>>(),
             vec![3000, 9090]
         );
     }
@@ -225,9 +252,6 @@ ports:
     #[test]
     fn rejects_missing_ports() {
         let yaml = "name: x\ndomain: x\n";
-        assert!(matches!(
-            Manifest::parse(yaml),
-            Err(ManifestError::NoPorts)
-        ));
+        assert!(matches!(Manifest::parse(yaml), Err(ManifestError::NoPorts)));
     }
 }

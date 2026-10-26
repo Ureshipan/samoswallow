@@ -27,8 +27,11 @@ impl Config {
         let database_url = std::env::var("SWALLOW_DATABASE_URL")
             .unwrap_or_else(|_| "sqlite://samoswallow.db?mode=rwc".to_string());
 
-        let base_domain =
-            std::env::var("SWALLOW_BASE_DOMAIN").unwrap_or_else(|_| "localhost".to_string());
+        let base_domain = std::env::var("SWALLOW_BASE_DOMAIN")
+            .unwrap_or_else(|_| "localhost".to_string())
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
 
         let state_dir = std::env::var("SWALLOW_STATE_DIR")
             .unwrap_or_else(|_| "./state".to_string())

@@ -17,7 +17,10 @@ pub fn router(state: AppState) -> Router {
         .route("/apps/{id}", get(app_detail))
         .route("/apps/{id}/deploy", post(deploy_app))
         .route("/apps/{id}/settings", post(update_app_settings))
-        .route("/apps/{id}/ports/{port}/settings", post(update_port_settings))
+        .route(
+            "/apps/{id}/ports/{port}/settings",
+            post(update_port_settings),
+        )
         .route("/apps/{id}/delete", post(delete_app))
         .route("/instances/{id}/restart", post(restart_instance))
         .route("/instances/{id}/stop", post(stop_instance))
@@ -106,7 +109,7 @@ const BUILD_LOG_JS: &str = r#"
 })();
 "#;
 
-fn layout(title: &str, body: Markup) -> Markup {
+pub(crate) fn layout(title: &str, body: Markup) -> Markup {
     html! {
         (DOCTYPE)
         html lang="en" {
@@ -120,6 +123,7 @@ fn layout(title: &str, body: Markup) -> Markup {
                 header class="row" {
                     a href="/" { "🚛 samoswallow" }
                     div class="row" style="gap:12px" {
+                        a href="/caddy" { "Маршруты Caddy" }
                         span id="caddy-badge" class="badge" title="Статус reverse-proxy Caddy" { "Caddy: …" }
                         form class="inline" method="post" action="/logout" {
                             button type="submit" { "Выйти" }
@@ -159,7 +163,12 @@ async fn dashboard(State(state): State<AppState>) -> ApiResult<Markup> {
             .ok()
             .and_then(|v| v.into_iter().next())
             .and_then(|i| i.host_port);
-        summaries.push(Summary { app, running, total, open_port });
+        summaries.push(Summary {
+            app,
+            running,
+            total,
+            open_port,
+        });
     }
 
     Ok(layout(
@@ -235,6 +244,7 @@ async fn create_app(
     State(state): State<AppState>,
     Form(form): Form<CreateAppForm>,
 ) -> ApiResult<Redirect> {
+    let _configuration_guard = state.operations.configuration.lock().await;
     let branch = if form.default_branch.trim().is_empty() {
         "main"
     } else {
@@ -248,6 +258,17 @@ async fn create_app(
         return Err(ApiError::BadRequest(format!(
             "domain '{domain}' is already in use"
         )));
+    }
+    if crate::proxy::host_taken(
+        &state.db,
+        &format!("{domain}.{}", state.config.base_domain),
+        -1,
+    )
+    .await?
+    {
+        return Err(ApiError::BadRequest(
+            "domain is reserved by an external Caddy route".into(),
+        ));
     }
     let (data_dir, mount_path) =
         crate::api::validate_data_mount(Some(&form.data_dir), Some(&form.mount_path))?;
@@ -534,7 +555,7 @@ async fn app_detail(State(state): State<AppState>, Path(id): Path<i64>) -> ApiRe
                                     td class="mono" { (b.image_tag.clone().unwrap_or_default()) }
                                     td class="muted" { (b.created_at) }
                                     td {
-                                        @if b.status == "success" {
+                                        @if b.status == "success" && b.manifest.is_some() && b.image_id.is_some() {
                                             form class="inline" method="post" action={ "/builds/" (b.id) "/rollback" } {
                                                 button type="submit" { "Откатить сюда" }
                                             }
@@ -597,6 +618,7 @@ async fn update_app_settings(
     Path(id): Path<i64>,
     Form(form): Form<SettingsForm>,
 ) -> ApiResult<Redirect> {
+    let _configuration_guard = state.operations.configuration.lock().await;
     App::get(&state.db, id).await?;
     let (data_dir, mount_path) =
         crate::api::validate_data_mount(Some(&form.data_dir), Some(&form.mount_path))?;
@@ -641,6 +663,8 @@ async fn update_port_settings(
 }
 
 async fn delete_app(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult<Redirect> {
+    let _app_guard = state.operations.app(id).await;
+    let _configuration_guard = state.operations.configuration.lock().await;
     if let Ok(instances) = Instance::list_running_for_app(&state.db, id).await {
         for inst in instances {
             if let Some(cid) = &inst.container_id {
@@ -650,7 +674,10 @@ async fn delete_app(State(state): State<AppState>, Path(id): Path<i64>) -> ApiRe
     }
     if let Ok(ports) = AppPort::list_for_app(&state.db, id).await {
         for p in ports {
-            let _ = state.caddy.remove_app_port_route(id, p.container_port).await;
+            let _ = state
+                .caddy
+                .remove_app_port_route(id, p.container_port)
+                .await;
         }
     }
     let _ = state.caddy.remove_app_route(id).await;
@@ -706,9 +733,15 @@ async fn restart_instance(
     Path(id): Path<i64>,
 ) -> ApiResult<Redirect> {
     let inst = Instance::get(&state.db, id).await?;
+    let _app_guard = state.operations.app(inst.app_id).await;
+    let _configuration_guard = state.operations.configuration.lock().await;
     let app_id = inst.app_id;
     if let Some(cid) = &inst.container_id {
-        state.docker.restart(cid).await.map_err(ApiError::Internal)?;
+        state
+            .docker
+            .restart(cid)
+            .await
+            .map_err(ApiError::Internal)?;
         Instance::set_status(&state.db, id, "running").await?;
     }
     Ok(Redirect::to(&format!("/apps/{app_id}")))
@@ -716,6 +749,8 @@ async fn restart_instance(
 
 async fn stop_instance(State(state): State<AppState>, Path(id): Path<i64>) -> ApiResult<Redirect> {
     let inst = Instance::get(&state.db, id).await?;
+    let _app_guard = state.operations.app(inst.app_id).await;
+    let _configuration_guard = state.operations.configuration.lock().await;
     let app_id = inst.app_id;
     if let Some(cid) = &inst.container_id {
         state

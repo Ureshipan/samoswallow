@@ -3,7 +3,9 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use argon2::password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::{
+    rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString,
+};
 use argon2::Argon2;
 use axum::extract::{Form, State};
 use axum::http::{Request, StatusCode};
@@ -178,7 +180,11 @@ pub async fn login_submit(
     };
 
     if !verify_password(&form.password, &hash) {
-        return (StatusCode::UNAUTHORIZED, login_markup(Some("Неверный пароль"))).into_response();
+        return (
+            StatusCode::UNAUTHORIZED,
+            login_markup(Some("Неверный пароль")),
+        )
+            .into_response();
     }
 
     let token = state.sessions.create();

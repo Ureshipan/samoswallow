@@ -10,6 +10,10 @@ mod hooks;
 mod manifest;
 mod metrics;
 mod models;
+mod operations;
+mod proxy;
+#[cfg(test)]
+mod test_support;
 mod web;
 
 use anyhow::Context;
@@ -68,14 +72,18 @@ async fn main() -> anyhow::Result<()> {
     };
     let self_upstream = format!("{dial_ip}:{}", config.listen_addr.port());
     match caddy.sync_self_route(&self_host, &self_upstream).await {
-        Ok(()) => info!(host = %self_host, upstream = %self_upstream, "samoswallow reachable via Caddy subdomain"),
+        Ok(()) => {
+            info!(host = %self_host, upstream = %self_upstream, "samoswallow reachable via Caddy subdomain")
+        }
         Err(e) => warn!(error = %e, "could not register samoswallow's own Caddy route"),
     }
 
     // Bring deployed apps back after a host reboot: restart surviving
     // containers, clean up vanished ones, and re-apply Caddy routes (Caddy comes
     // up with an empty config). Best-effort — the daemon serves regardless.
+    let operations = operations::Operations::default();
     let reconciler = deploy::Deployer {
+        operations: operations.clone(),
         db: db.clone(),
         docker: docker.clone(),
         caddy: caddy.clone(),
@@ -86,6 +94,16 @@ async fn main() -> anyhow::Result<()> {
         Err(e) => warn!(error = %e, "startup reconciliation failed"),
     }
 
+    if let Err(e) = async {
+        let routes = proxy::list(&db).await?;
+        caddy.replace_manual_routes(&routes).await?;
+        anyhow::Ok(())
+    }
+    .await
+    {
+        warn!(error = %e, "could not restore external Caddy routes");
+    }
+
     // Background sampler: records CPU/memory time-series for running instances.
     metrics::spawn(db.clone(), docker.clone());
 
@@ -94,6 +112,7 @@ async fn main() -> anyhow::Result<()> {
         .with_context(|| format!("binding {}", config.listen_addr))?;
 
     let state = AppState {
+        operations,
         db,
         config,
         docker,
@@ -105,6 +124,7 @@ async fn main() -> anyhow::Result<()> {
         .merge(api::router(state.clone()))
         .merge(auth::router(state.clone()))
         .merge(hooks::router(state.clone()))
+        .merge(proxy::router(state.clone()))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::require_auth,
