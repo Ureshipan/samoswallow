@@ -119,6 +119,18 @@ def operate(op,project,rev,lang,files,path='/'):
     pointer=folder/'current'
     old=pointer.read_text().strip() if pointer.exists() else ''
     exe,main,test=LANG[lang]
+    if op=='status':
+        result={}
+        for env in ('dev','live'):
+            active=ROOT/'apps'/project/env/'current'
+            revision=active.read_text().strip() if active.is_file() else ''
+            state='stopped'
+            if ID.fullmatch(revision):
+                app,side=names(project,env,revision)
+                states=[docker('inspect','--format','{{.State.Status}}',name,check=False) for name in (app,side)]
+                state='running' if states==['running','running'] else 'unavailable'
+            result[env]={'state':state,'revision':revision or None}
+        return result
     if op in ('stop','stop-preview'):
         if old:
             if op=='stop' and rev!=old:raise ValueError('Live revision changed; confirm the current version')
