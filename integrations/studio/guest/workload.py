@@ -15,6 +15,7 @@ import subprocess
 from decimal import Decimal
 import sys
 import time
+import tempfile
 import yaml
 
 BASE = Path("/var/lib/studio")
@@ -163,6 +164,35 @@ def materialize(src, files):
         path.write_text(value)
 
 
+def volume_spec(name, volume):
+    if isinstance(volume, str):
+        parts = volume.split(":")
+        if len(parts) == 1:
+            target = parts[0]
+            origin = "vol-" + hashlib.sha256((name + target).encode()).hexdigest()[:16]
+            ro = False
+        elif len(parts) in (2, 3) and (len(parts) == 2 or parts[2] in ("ro", "rw")):
+            origin, target = parts[:2]
+            ro = parts[-1] == "ro"
+        else:
+            raise ValueError("Invalid mount")
+    elif (
+        isinstance(volume, dict)
+        and not set(volume) - {"type", "source", "target", "read_only"}
+        and volume.get("type") in ("volume", "bind")
+    ):
+        origin, target, ro = (
+            volume["source"],
+            volume["target"],
+            bool(volume.get("read_only")),
+        )
+    else:
+        raise ValueError("Invalid mount options")
+    absolute(target)
+    local(origin)
+    return origin, target, ro
+
+
 def parse_release(src):
     descriptor = next(
         (
@@ -245,6 +275,188 @@ def parse_release(src):
     ):
         raise ValueError("Invalid readiness settings")
     return services, web, port, health, settings
+
+
+# Only literal database constructors are resolved. Environment, templating and
+# generated code need a runtime test. A static observation is advisory.
+DB_OPEN = re.compile(
+    r"""(?:sqlite3\.connect|new\s+(?:DatabaseSync|Database)|sqlite3\.Database)\s*\(\s*"""
+    r"""(?:path\.join\(\s*__dirname\s*,\s*(?P<joined>(?:["'][\w./-]+["']\s*,?\s*)+)\)|["'](?P<literal>[\w./-]+)["'])"""
+)
+
+
+def covering_mount(database_path, mounts):
+    parents = (database_path, *database_path.parents)
+    return next((target for target in parents if target in mounts), None)
+
+
+def diagnose(files):
+    findings = []
+
+    def report(severity, code, message, **location):
+        item = dict(severity=severity, code=code, message=message, **location)
+        if len(findings) < 60:
+            findings.append(item)
+        elif severity == "error":
+            for index in range(len(findings) - 1, -1, -1):
+                if findings[index]["severity"] == "warning":
+                    findings[index] = item
+                    break
+
+    with tempfile.TemporaryDirectory() as folder:
+        src = Path(folder)
+        materialize(src, files)
+        try:
+            services, web, port, health, settings = parse_release(src)
+        except (ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError) as exc:
+            report("error", "manifest.invalid", str(exc)[:320])
+            return {"passed": False, "diagnostics": findings}
+        required = settings.get("storagePaths", {})
+        if not isinstance(required, dict) or set(required) - services.keys():
+            report(
+                "error",
+                "storage.configuration",
+                "storagePaths must map existing services to lists of absolute paths.",
+                file="studio.json",
+            )
+            required = {}
+        for name, service in services.items():
+            mounts = {}
+            try:
+                for volume in service.get("volumes", []):
+                    origin, target, ro = volume_spec(name, volume)
+                    if Path(target) in mounts:
+                        report(
+                            "error",
+                            "volume.duplicate",
+                            f"Duplicate mount target {target}",
+                            service=name,
+                        )
+                    mounts[Path(target)] = ro
+            except (KeyError, ValueError, TypeError) as exc:
+                report("error", "volume.invalid", str(exc)[:320], service=name)
+            try:
+                paths = required.get(name, [])
+                if not isinstance(paths, list):
+                    raise ValueError("Expected a list in storagePaths")
+                for path in paths:
+                    target = covering_mount(Path(absolute(path)), mounts)
+                    if target is None or mounts[target]:
+                        report(
+                            "error",
+                            "storage.required",
+                            f"Declared persistent path {path} needs a writable volume.",
+                            service=name,
+                            file="studio.json",
+                        )
+            except (TypeError, ValueError) as exc:
+                report(
+                    "error",
+                    "storage.configuration",
+                    str(exc),
+                    service=name,
+                    file="studio.json",
+                )
+            build = service.get("build")
+            if build is None:
+                if not service.get("image"):
+                    report(
+                        "error",
+                        "service.no_image",
+                        "Service needs an image or a build context.",
+                        service=name,
+                    )
+                continue
+            try:
+                build = {"context": build} if isinstance(build, str) else build
+                context = src / local(build.get("context", "."))
+                recipe = context / local(build.get("dockerfile", "Dockerfile"))
+                dockerfile = recipe.read_text()
+            except (ValueError, AttributeError, OSError, TypeError):
+                report(
+                    "error",
+                    "build.dockerfile",
+                    "Build context or Dockerfile is missing or invalid.",
+                    service=name,
+                )
+                continue
+            # Map only conventional COPY . . in the final build stage.
+            stage = re.split(r"^\s*FROM\s+", dockerfile, flags=re.M | re.I)[-1]
+            workdirs = re.findall(r"^\s*WORKDIR\s+(/[-\w./]+)\s*$", stage, re.M | re.I)
+            if (
+                not workdirs
+                or len(set(workdirs)) != 1
+                or not re.search(r"^\s*COPY\s+\./?\s+\./?\s*$", stage, re.M | re.I)
+            ):
+                continue
+            workdir = Path(workdirs[0])
+            try:
+                cwd = (
+                    Path(absolute(service["working_dir"]))
+                    if "working_dir" in service
+                    else workdir
+                )
+            except (ValueError, TypeError):
+                report(
+                    "error",
+                    "service.working_dir",
+                    "working_dir must be an absolute container path.",
+                    service=name,
+                )
+                continue
+            for filename, code in files.items():
+                source = src / filename
+                if not source.is_relative_to(context) or source.suffix not in (
+                    ".js",
+                    ".cjs",
+                    ".mjs",
+                    ".py",
+                ):
+                    continue
+                for match in DB_OPEN.finditer(code):
+                    if match["joined"]:
+                        dbfile = workdir / source.relative_to(context).parent
+                        for part in re.findall(
+                            r"""["']([\w./-]+)["']""", match["joined"]
+                        ):
+                            dbfile /= part
+                    else:
+                        dbfile = cwd / match["literal"]
+                    if dbfile.suffix.lower() not in (".db", ".sqlite", ".sqlite3"):
+                        continue
+                    dbfile = Path(os.path.normpath(dbfile))
+                    covering = covering_mount(dbfile, mounts)
+                    location = dict(
+                        service=name,
+                        file=filename,
+                        line=code.count("\n", 0, match.start()) + 1,
+                    )
+                    if covering is None:
+                        targets = ", ".join(map(str, mounts)) or "(none)"
+                        report(
+                            "warning",
+                            "storage.unmounted",
+                            f"SQLite opens {dbfile} outside the configured volumes: {targets}. Verify persistence after recreation.",
+                            **location,
+                        )
+                    elif mounts[covering]:
+                        report(
+                            "warning",
+                            "storage.read_only",
+                            f"SQLite opens {dbfile} on a read-only mount. Verify that writes are unnecessary.",
+                            **location,
+                        )
+        if not settings.get("test"):
+            report(
+                "warning",
+                "test.missing",
+                "studio.json has no test command. HTTP readiness alone does not verify application behavior.",
+            )
+    return {
+        "passed": all(item["severity"] != "error" for item in findings),
+        "endpoint": {"service": web, "port": port, "health": health},
+        "diagnostics": findings,
+    }
 
 
 def prepare(project, rev, files):
@@ -373,36 +585,7 @@ def render(project, rev, lane):
             safe["shm_size"] = bytes_limit(s["shm_size"], 64 * 1024**2)
         mounts = []
         for volume in s.get("volumes", []):
-            if isinstance(volume, str):
-                parts = volume.split(":")
-                if len(parts) == 1:
-                    target = parts[0]
-                    origin = (
-                        "vol-"
-                        + hashlib.sha256((name + target).encode()).hexdigest()[:16]
-                    )
-                    ro = False
-                elif len(parts) in (2, 3) and (
-                    len(parts) == 2 or parts[2] in ("ro", "rw")
-                ):
-                    origin, target = parts[:2]
-                    ro = parts[-1] == "ro"
-                else:
-                    raise ValueError("Invalid mount")
-            elif (
-                isinstance(volume, dict)
-                and not set(volume) - {"type", "source", "target", "read_only"}
-                and volume.get("type") in ("volume", "bind")
-            ):
-                origin, target, ro = (
-                    volume["source"],
-                    volume["target"],
-                    bool(volume.get("read_only")),
-                )
-            else:
-                raise ValueError("Invalid mount options")
-            absolute(target)
-            local(origin)
+            origin, target, ro = volume_spec(name, volume)
             src = release / "src" / origin
             if origin.startswith("./") and ro and src.exists():
                 source = src
@@ -585,6 +768,8 @@ def execute(p):
         or lane not in ("dev", "live")
     ):
         raise ValueError("Invalid identity")
+    if op == "diagnose":
+        return diagnose(p["files"])
     folder = directory(project, lane)
     folder.mkdir(parents=True, exist_ok=True)
     group = "s-" + project + "-" + lane

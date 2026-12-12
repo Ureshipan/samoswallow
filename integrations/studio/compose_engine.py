@@ -188,6 +188,29 @@ def allowed(project, rev):
 def operate(op, project, rev, files, path="/"):
     if not ID.fullmatch(project) or not ID.fullmatch(rev):
         raise ValueError("Invalid identity")
+    if op in ("check", "diagnose", "deploy"):
+        report = guest(project, rev, "diagnose", files=files)
+        if op == "diagnose" or not report["passed"]:
+            return report
+        stage = "build"
+        try:
+            meta = guest(project, rev, "prepare", files=files)
+            stage = "readiness" if op == "check" else "deploy"
+            result = (
+                guest(project, rev, "activate")
+                if op == "check"
+                else publish(project, rev, meta)
+            )
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            log = str(exc)[-4500:]
+            hint = "Inspect the operation log for this revision."
+            if stage == "build" and "gyp" in log and "Python" in log:
+                hint = "A native Node dependency needs node-gyp and a Python build toolchain in the build image."
+            report["diagnostics"].append(
+                {"severity": "error", "code": stage + ".failed", "message": hint}
+            )
+            return {**report, "passed": False, "error": log}
+        return {**report, **result}
     if op == "status":
         return {k: guest(project, rev, "status", k) for k in ("dev", "live")}
     if op in ("logs", "live-logs", "test", "probe", "stop-preview"):
@@ -208,11 +231,10 @@ def operate(op, project, rev, files, path="/"):
             if instance["status"] == "running":
                 panel.call("/api/instances/" + str(instance["id"]) + "/stop", {})
         return guest(project, rev, "stop", "live")
-    if op not in ("check", "deploy"):
-        raise ValueError("Unknown action")
-    meta = guest(project, rev, "prepare", files=files)
-    if op == "check":
-        return guest(project, rev, "activate")
+    raise ValueError("Unknown action")
+
+
+def publish(project, rev, meta):
     repo = gateway_repo(project, rev, meta["health"])
     root = project_root(project)
     (root / "bridge").mkdir(parents=True, exist_ok=True)

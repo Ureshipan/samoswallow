@@ -4,6 +4,7 @@ A local companion for Samos Assistant. The agent starts from an empty project an
 
 | Action | Result |
 | --- | --- |
+| diagnose | Inspect the revision without building it. Return errors, warnings, locations and the selected HTTP endpoint. |
 | check | Build the immutable revision with a platform Dockerfile and start a private container and sidecar. Verify GET / on port 8080. |
 | test | Run the project's test.py or test.js in a disposable container. If the matching preview is up, tests share its private loopback network. |
 | probe / logs | Fetch a local app path or read bounded container output. |
@@ -26,3 +27,9 @@ The normal samoswallow API creates a native app, builds its trusted HTTP relay f
 Install with `python deploy/install-studio.py --compose /path/to/integrations/studio` from the Assistant checkout. The guest installer uses the current readable Debian kernel and initrd, an Alpine filesystem, QEMU, socat, OpenSSH and git. KVM is optional. The SSH, registry proxy and read-only Git transports bind host loopback only. The VM uses restricted user networking and a project-data file share. Its 14 GiB system disk and the 1 GiB per project/environment data disks are sparse. Stop workloads and the VM before cold-copying these disks.
 
 The acceptance fixture at `tests/verify_ntfy.py` deploys unmodified ntfy behind HAProxy. Run it against a disposable loopback-only samoswallow instance using base domain studio.test and a separate Caddy instance: `python3 tests/verify_ntfy.py --panel-port 18715 --http-port 18717`. The test panel needs the locally configured studio login, an independent database, and a disjoint range of app/build/instance IDs when sharing host Docker. It checks private readiness, native deploy/update/stop/rollback, message persistence, binary attachments and isolation between preview and production. It stops both environments on success. Its data is kept under the printed fixture ID.
+
+### Deployment diagnostics
+
+Compose runs the same diagnostic pass for `diagnose`, `check` and `deploy`. Configuration errors stop the operation. Advisory findings accompany the build and readiness result, including the diagnostic log on failure. Each finding includes a severity and a stable code. A service, source file and line are included when known.
+
+For any language, the optional `studio.json` field `"storagePaths":{"web":["/data/uploads","/data/application.db"]}` declares paths that must persist. The closest enclosing mount must be writable. For conventional final-stage `WORKDIR` and `COPY . .`, the checker also recognizes literal SQLite opens in Python and JavaScript. Dynamic paths and production persistence need application-level tests.

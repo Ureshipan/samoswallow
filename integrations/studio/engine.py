@@ -124,6 +124,11 @@ def operate(op,project,rev,lang,files,path='/'):
     pointer=folder/'current'
     old=pointer.read_text().strip() if pointer.exists() else ''
     exe,main,test=LANG[lang]
+    if op=='diagnose':
+        findings=[]
+        if main not in files:findings.append({'severity':'error','code':'entrypoint.missing','file':main,'message':'Missing runtime entry point.'})
+        if test not in files:findings.append({'severity':'warning','code':'test.missing','file':test,'message':'No application test for this revision.'})
+        return {'passed':main in files,'diagnostics':findings}
     if op=='status':
         result={}
         for env in ('dev','live'):
