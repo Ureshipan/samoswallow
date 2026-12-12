@@ -52,6 +52,13 @@ class Diagnostics(unittest.TestCase):
         )
         self.assertTrue(workload.diagnose(self.files)["passed"])
 
+    def test_root_working_directory_is_valid(self):
+        self.files["compose.yaml"] += "    working_dir: /\n"
+        self.files["src/store.js"] = "new Database('data/file.db')"
+        report = workload.diagnose(self.files)
+        self.assertTrue(report["passed"])
+        self.assertFalse(report["diagnostics"])
+
     def test_build_context_and_manifest_errors(self):
         del self.files["Dockerfile"]
         self.assertIn(

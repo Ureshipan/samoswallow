@@ -390,20 +390,14 @@ def diagnose(files):
             ):
                 continue
             workdir = Path(workdirs[0])
-            try:
-                cwd = (
-                    Path(absolute(service["working_dir"]))
-                    if "working_dir" in service
-                    else workdir
-                )
-            except (ValueError, TypeError):
-                report(
-                    "error",
-                    "service.working_dir",
-                    "working_dir must be an absolute container path.",
-                    service=name,
-                )
-                continue
+            configured_cwd = service.get("working_dir", str(workdir))
+            # Docker permits ordinary absolute POSIX working directories, including /.
+            # Skip unresolved expressions when estimating relative source paths.
+            cwd = (
+                Path(configured_cwd)
+                if isinstance(configured_cwd, str) and configured_cwd.startswith("/")
+                else None
+            )
             for filename, code in files.items():
                 source = src / filename
                 if not source.is_relative_to(context) or source.suffix not in (
@@ -421,7 +415,11 @@ def diagnose(files):
                         ):
                             dbfile /= part
                     else:
-                        dbfile = cwd / match["literal"]
+                        dbfile = Path(match["literal"])
+                        if not dbfile.is_absolute():
+                            if cwd is None:
+                                continue
+                            dbfile = cwd / dbfile
                     if dbfile.suffix.lower() not in (".db", ".sqlite", ".sqlite3"):
                         continue
                     dbfile = Path(os.path.normpath(dbfile))
