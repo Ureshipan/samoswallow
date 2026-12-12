@@ -112,6 +112,11 @@ def retire_images(project,keep):
             docker('image','rm',repo+':'+tag,check=False)
 
 def operate(op,project,rev,lang,files,path='/'):
+    if lang=='compose':
+        import importlib.util
+        spec=importlib.util.spec_from_file_location('studio_compose',Path(__file__).with_name('compose_engine.py'))
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        return module.operate(op,project,rev,files,path)
     if not ID.fullmatch(project) or not ID.fullmatch(rev) or lang not in LANG:raise ValueError('Invalid project')
     lane='live' if op in ('deploy','stop','live-logs') else 'dev'
     folder=ROOT/'apps'/project/lane
