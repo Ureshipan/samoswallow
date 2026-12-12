@@ -23,4 +23,10 @@ if [ -f /usr/local/bin/studio-workload ]; then
 fi
 export HTTP_PROXY=http://10.0.2.100:3128 HTTPS_PROXY=http://10.0.2.100:3128 NO_PROXY=localhost,127.0.0.1
 dockerd --exec-opt native.cgroupdriver=cgroupfs --storage-driver=overlay2 --log-opt max-size=1m --log-opt max-file=1 > /var/log/docker.log 2>&1 &
+if [ -f /usr/local/bin/studio-workload ]; then
+    (
+        until docker info >/dev/null 2>&1; do sleep 2; done
+        python3 /usr/local/bin/studio-workload resume
+    ) >>/var/log/studio-resume.log 2>&1 &
+fi
 exec /sbin/init

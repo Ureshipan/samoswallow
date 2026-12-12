@@ -454,15 +454,20 @@ def readptr(folder):
 
 def endpoint(config, group, meta):
     cid = compose(config, group, "ps", "-q", meta["web"])[0]
-    networks = json.loads(
-        run("docker", "inspect", "--format", "{{json .NetworkSettings.Networks}}", cid)[
-            0
-        ]
-    )
+    sandbox, raw_networks = run(
+        "docker",
+        "inspect",
+        "--format",
+        "{{.NetworkSettings.SandboxKey}} {{json .NetworkSettings.Networks}}",
+        cid,
+    )[0].split(" ", 1)
+    if not re.fullmatch(r"/var/run/docker/netns/[a-f0-9]+", sandbox):
+        raise ValueError("Invalid container network namespace")
+    networks = json.loads(raw_networks)
     addr = ipaddress.IPv4Address(next(iter(networks.values()))["IPAddress"])
     if not addr.is_private:
         raise ValueError("Expected an internal guest endpoint")
-    return {"host": str(addr), "port": meta["port"]}
+    return {"host": str(addr), "port": meta["port"], "sandbox": sandbox}
 
 
 def publish(folder, revision, address):
@@ -722,6 +727,27 @@ if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["mounts"]:
             restore_mounts()
+        elif sys.argv[1:] == ["resume"]:
+            for pointer in BASE.glob("*/*/current"):
+                lane, project = pointer.parent.name, pointer.parent.parent.name
+                if lane in ("dev", "live") and ID.fullmatch(project):
+                    try:
+                        execute(
+                            dict(
+                                project=project,
+                                rev=readptr(pointer.parent),
+                                lane=lane,
+                                op="activate",
+                            )
+                        )
+                    except Exception as exc:
+                        print(
+                            "Resume failed",
+                            project,
+                            lane,
+                            str(exc)[:200],
+                            file=sys.stderr,
+                        )
         else:
             print(json.dumps(execute(json.load(sys.stdin))))
     except Exception as exc:

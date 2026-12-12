@@ -7,7 +7,6 @@ from pathlib import Path
 import re
 import select
 import shutil
-import ipaddress
 import socket
 import socketserver
 import subprocess
@@ -287,9 +286,8 @@ class Session(socketserver.StreamRequestHandler):
                                 pass
                 return
             address = json.loads((project_root(project) / "endpoint.json").read_text())
-            if (
-                address.get("revision") != rev
-                or not ipaddress.IPv4Address(address["host"]).is_private
+            if address.get("revision") != rev or not re.fullmatch(
+                r"/var/run/docker/netns/[a-f0-9]+", address.get("sandbox", "")
             ):
                 return
             local, remote = socket.socketpair()
@@ -299,7 +297,7 @@ class Session(socketserver.StreamRequestHandler):
                 subprocess.Popen(
                     ssh(
                         "root@127.0.0.1",
-                        f"exec nc {ipaddress.IPv4Address(address['host'])} {int(address['port'])}",
+                        f"exec nsenter -n{address['sandbox']} nc 127.0.0.1 {int(address['port'])}",
                     ),
                     stdin=remote,
                     stdout=remote,
