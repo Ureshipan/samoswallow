@@ -1,0 +1,10 @@
+name: samos-miniapps
+dockerfile: ./Dockerfile
+domain: miniapps
+ports:
+  - container: 8080
+resources:
+  cpu: "0.5"
+  memory: "128m"
+healthcheck:
+  path: /healthz
