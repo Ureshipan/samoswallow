@@ -10,7 +10,7 @@ mount -t tmpfs tmpfs /run
 mount -t tmpfs tmpfs /dev/shm
 mount -t cgroup2 none /sys/fs/cgroup
 hostname studio-guest
-for module in virtio_net overlay bridge br_netfilter veth nf_nat ip_tables iptable_nat xt_MASQUERADE nf_conntrack nf_tables; do modprobe "$module" || true; done
+for module in loop virtio_net overlay bridge br_netfilter veth nf_nat ip_tables iptable_nat xt_MASQUERADE nf_conntrack nf_tables; do modprobe "$module" || true; done
 ip link set lo up
 for dev in /sys/class/net/*; do
     nic=${dev##*/}
