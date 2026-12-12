@@ -19,6 +19,7 @@ spec.loader.exec_module(workload)
 class Diagnostics(unittest.TestCase):
     def setUp(self):
         self.files = {
+            "test.js": "",
             "Dockerfile": "FROM node:22\nWORKDIR /app\nCOPY . .\n",
             "compose.yaml": "services:\n  web:\n    build: .\n    volumes: [store:/data]\n",
             "studio.json": json.dumps({"test": ["node", "test.js"]}),
@@ -58,6 +59,14 @@ class Diagnostics(unittest.TestCase):
         report = workload.diagnose(self.files)
         self.assertTrue(report["passed"])
         self.assertFalse(report["diagnostics"])
+
+    def test_missing_script_and_invalid_test_config(self):
+        del self.files["test.js"]
+        report = workload.diagnose(self.files)
+        self.assertIn("test.script_absent", [x["code"] for x in report["diagnostics"]])
+        self.assertTrue(report["passed"])
+        self.files["studio.json"] = json.dumps({"test": "node test.js"})
+        self.assertFalse(workload.diagnose(self.files)["passed"])
 
     def test_build_context_and_manifest_errors(self):
         del self.files["Dockerfile"]

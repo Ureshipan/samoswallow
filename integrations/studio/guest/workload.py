@@ -320,6 +320,19 @@ def diagnose(files):
                 file="studio.json",
             )
             required = {}
+        test = settings.get("test")
+        if test is not None and (
+            not isinstance(test, list)
+            or not test
+            or not all(isinstance(arg, str) for arg in test)
+        ):
+            report(
+                "error",
+                "test.invalid",
+                "Expected an argument array for the test command.",
+                file="studio.json",
+            )
+            test = None
         for name, service in services.items():
             mounts = {}
             try:
@@ -398,6 +411,25 @@ def diagnose(files):
                 if isinstance(configured_cwd, str) and configured_cwd.startswith("/")
                 else None
             )
+            if (
+                name == web
+                and test
+                and len(test) > 1
+                and test[0] in ("node", "python", "python3")
+                and re.fullmatch(r"[a-zA-Z0-9_./-]+\.(?:js|cjs|mjs|py)", test[1])
+                and cwd
+            ):
+                script = Path(os.path.normpath(cwd / test[1]))
+                if script.is_relative_to(workdir):
+                    mapped = context / script.relative_to(workdir)
+                    if not mapped.is_file():
+                        report(
+                            "warning",
+                            "test.script_absent",
+                            f"Test command references {script}, absent from the source snapshot. Confirm the build creates it.",
+                            service=name,
+                            file="studio.json",
+                        )
             for filename, code in files.items():
                 source = src / filename
                 if not source.is_relative_to(context) or source.suffix not in (
