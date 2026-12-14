@@ -32,6 +32,10 @@ pub struct App {
     /// Path the data directory appears at inside the container. Defaults to
     /// `/data` when empty; only meaningful when `data_dir` is set.
     pub mount_path: Option<String>,
+    /// Max wait for a candidate container; applies to deploy and rollback.
+    pub readiness_timeout_secs: i64,
+    /// Optional HTTP path in place of the repository manifest's healthcheck.
+    pub readiness_path_override: Option<String>,
     pub created_at: String,
 }
 
@@ -39,7 +43,7 @@ impl App {
     pub async fn list(db: &SqlitePool, owner_id: i64) -> sqlx::Result<Vec<App>> {
         sqlx::query_as::<_, App>(
             "SELECT id, owner_id, name, repo_url, default_branch, domain, manifest, \
-             webhook_secret, external_port, data_dir, mount_path, created_at \
+             webhook_secret, external_port, data_dir, mount_path, readiness_timeout_secs, readiness_path_override, created_at \
              FROM apps WHERE owner_id = ? ORDER BY created_at DESC, id DESC",
         )
         .bind(owner_id)
@@ -52,7 +56,7 @@ impl App {
     pub async fn list_all(db: &SqlitePool) -> sqlx::Result<Vec<App>> {
         sqlx::query_as::<_, App>(
             "SELECT id, owner_id, name, repo_url, default_branch, domain, manifest, \
-             webhook_secret, external_port, data_dir, mount_path, created_at \
+             webhook_secret, external_port, data_dir, mount_path, readiness_timeout_secs, readiness_path_override, created_at \
              FROM apps ORDER BY id",
         )
         .fetch_all(db)
@@ -62,7 +66,7 @@ impl App {
     pub async fn get(db: &SqlitePool, id: i64) -> sqlx::Result<App> {
         sqlx::query_as::<_, App>(
             "SELECT id, owner_id, name, repo_url, default_branch, domain, manifest, \
-             webhook_secret, external_port, data_dir, mount_path, created_at \
+             webhook_secret, external_port, data_dir, mount_path, readiness_timeout_secs, readiness_path_override, created_at \
              FROM apps WHERE id = ?",
         )
         .bind(id)
@@ -131,6 +135,23 @@ impl App {
             .bind(id)
             .execute(db)
             .await?;
+        Ok(())
+    }
+
+    pub async fn set_readiness(
+        db: &SqlitePool,
+        id: i64,
+        timeout_secs: i64,
+        path_override: Option<&str>,
+    ) -> sqlx::Result<()> {
+        sqlx::query(
+            "UPDATE apps SET readiness_timeout_secs=?, readiness_path_override=? WHERE id=?",
+        )
+        .bind(timeout_secs)
+        .bind(path_override)
+        .bind(id)
+        .execute(db)
+        .await?;
         Ok(())
     }
 

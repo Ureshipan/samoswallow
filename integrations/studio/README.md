@@ -28,6 +28,23 @@ Install with `python deploy/install-studio.py --compose /path/to/integrations/st
 
 The acceptance fixture at `tests/verify_ntfy.py` deploys unmodified ntfy behind HAProxy. Run it against a disposable loopback-only samoswallow instance using base domain studio.test and a separate Caddy instance: `python3 tests/verify_ntfy.py --panel-port 18715 --http-port 18717`. The test panel needs the locally configured studio login, an independent database, and a disjoint range of app/build/instance IDs when sharing host Docker. It checks private readiness, native deploy/update/stop/rollback, message persistence, binary attachments and isolation between preview and production. It stops both environments on success. Its data is kept under the printed fixture ID.
 
+### Guest startup
+
+After mounting the application disks, the guest starts Docker and waits for
+its API before resuming the saved releases. If Docker exits with an error
+during startup, the guest retries after ten seconds. The shutdown script
+disables retries before stopping Docker and unmounting the disks.
+
+When an existing release is still warming up, Studio waits for Compose and
+the HTTP health check with `--no-recreate`. The current release, previous
+release and rollback snapshot stay in place. Check `/var/log/docker.log`
+and `/var/log/studio-resume.log` inside the guest for startup failures.
+
+For managed Studio hosts named `samos-<32 hex digits>`, Caddy opens a
+fresh HTTP connection to the relay per request. This prevents a request
+after an idle period from using a connection already closed by the guest.
+Browser connections to Caddy can still use keep-alive.
+
 ### Deployment diagnostics
 
 Compose runs the same diagnostic pass for `diagnose`, `check` and `deploy`. Configuration errors stop the operation. Advisory findings accompany the build and readiness result, including the diagnostic log on failure. Each finding includes a severity and a stable code. A service, source file and line are included when known.

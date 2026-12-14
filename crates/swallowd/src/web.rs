@@ -17,6 +17,7 @@ pub fn router(state: AppState) -> Router {
         .route("/apps/{id}", get(app_detail))
         .route("/apps/{id}/deploy", post(deploy_app))
         .route("/apps/{id}/settings", post(update_app_settings))
+        .route("/apps/{id}/readiness", post(update_readiness))
         .route(
             "/apps/{id}/ports/{port}/settings",
             post(update_port_settings),
@@ -472,6 +473,30 @@ async fn app_detail(State(state): State<AppState>, Path(id): Path<i64>) -> ApiRe
             }
 
             div class="card" {
+                h2 { "Проверка готовности" }
+                form method="post" action={ "/apps/" (app.id) "/readiness" } {
+                    div class="grid" {
+                        div {
+                            label for="readiness_timeout" { "Ожидание запуска, секунд (10–3600)" }
+                            input type="text" inputmode="numeric" id="readiness_timeout" name="timeout_secs"
+                                required value=(app.readiness_timeout_secs);
+                        }
+                        div {
+                            label for="readiness_path" { "HTTP-путь проверки" }
+                            input type="text" id="readiness_path" name="path_override"
+                                placeholder="Из swallow.yaml" value=(app.readiness_path_override.clone().unwrap_or_default());
+                        }
+                    }
+                    p class="muted" {
+                        "Пустой путь использует healthcheck.path из swallow.yaml. "
+                        "Для HTTP нужен ответ 2xx; перенаправления не считаются готовностью. "
+                        "Настройки применяются при следующем деплое или откате."
+                    }
+                    button class="primary" type="submit" { "Сохранить проверку" }
+                }
+            }
+
+            div class="card" {
                 h2 { "Инстансы" }
                 @if instances.is_empty() {
                     div class="muted" { "Ещё не деплоился." }
@@ -623,6 +648,25 @@ async fn update_app_settings(
     let (data_dir, mount_path) =
         crate::api::validate_data_mount(Some(&form.data_dir), Some(&form.mount_path))?;
     App::set_data_mount(&state.db, id, data_dir.as_deref(), mount_path.as_deref()).await?;
+    Ok(Redirect::to(&format!("/apps/{id}")))
+}
+
+#[derive(Deserialize)]
+struct ReadinessForm {
+    timeout_secs: i64,
+    #[serde(default)]
+    path_override: String,
+}
+
+async fn update_readiness(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Form(form): Form<ReadinessForm>,
+) -> ApiResult<Redirect> {
+    let path = crate::api::validate_readiness(form.timeout_secs, Some(&form.path_override))?;
+    let _guard = state.operations.configuration.lock().await;
+    App::get(&state.db, id).await?;
+    App::set_readiness(&state.db, id, form.timeout_secs, path.as_deref()).await?;
     Ok(Redirect::to(&format!("/apps/{id}")))
 }
 

@@ -1,4 +1,61 @@
 use std::net::SocketAddr;
+use std::path::Path;
+
+/// A directory can still exist on the root filesystem after a USB disconnect.
+/// Match the mounted filesystem to its UUID and track the mount ID as well:
+/// a rapid replug can reuse the same device number with a new mount.
+#[derive(Debug, Clone)]
+pub struct Volume {
+    pub root: std::path::PathBuf,
+    pub device: std::path::PathBuf,
+}
+
+impl Volume {
+    fn parse(pair: &str) -> anyhow::Result<Self> {
+        let (root, uuid) = pair
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("expected mount=UUID"))?;
+        anyhow::ensure!(
+            Path::new(root).is_absolute() && root != "/",
+            "invalid mount point"
+        );
+        Ok(Self {
+            root: root.into(),
+            device: format!("/dev/disk/by-uuid/{}", uuid::Uuid::parse_str(uuid)?).into(),
+        })
+    }
+
+    pub fn contains(&self, path: Option<&str>) -> bool {
+        path.is_some_and(|p| Path::new(p).starts_with(&self.root))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn mount_id(&self) -> Option<u64> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let device = self.device.metadata().ok()?;
+        if !device.file_type().is_block_device()
+            || device.rdev() != self.root.metadata().ok()?.dev()
+        {
+            return None;
+        }
+        let table = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+        table.lines().rev().find_map(|line| {
+            let mut fields = line.split_whitespace();
+            let id = fields.next()?;
+            if Path::new(fields.nth(3)?) != self.root
+                || !fields.next()?.split(',').any(|v| v == "rw")
+            {
+                return None;
+            }
+            id.parse().ok()
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn mount_id(&self) -> Option<u64> {
+        None
+    }
+}
 
 /// Runtime configuration for the daemon, sourced from environment variables.
 ///
@@ -16,9 +73,23 @@ pub struct Config {
     pub state_dir: std::path::PathBuf,
     /// Caddy Admin API base URL.
     pub caddy_admin_url: String,
+    pub volumes: Vec<Volume>,
 }
 
 impl Config {
+    pub fn require_volume(&self, path: Option<&str>) -> anyhow::Result<()> {
+        for volume in &self.volumes {
+            if volume.contains(path) {
+                anyhow::ensure!(
+                    volume.mount_id().is_some(),
+                    "data volume {} unavailable",
+                    volume.root.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn from_env() -> anyhow::Result<Self> {
         let listen_addr = std::env::var("SWALLOW_LISTEN")
             .unwrap_or_else(|_| "127.0.0.1:8080".to_string())
@@ -41,6 +112,11 @@ impl Config {
             .unwrap_or_else(|_| "http://127.0.0.1:2019".to_string());
 
         Ok(Self {
+            volumes: std::env::var("SWALLOW_VOLUMES")
+                .unwrap_or_default()
+                .split_whitespace()
+                .map(Volume::parse)
+                .collect::<anyhow::Result<_>>()?,
             listen_addr,
             database_url,
             base_domain,

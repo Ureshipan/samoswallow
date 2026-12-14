@@ -4,6 +4,7 @@ set -eu
 here=$(dirname "$0")
 "$here/connect.sh" 'sh -s' <<'GUEST' || true
 # Let Docker stop writers before unmounting their filesystems.
+touch /run/studio-stopping
 pid=$(cat /run/docker.pid 2>/dev/null || true)
 if [ -n "$pid" ] && [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = dockerd ]; then
     kill -TERM "$pid"

@@ -194,6 +194,7 @@ pub async fn state(caddy_url: &str, docker_url: &str) -> crate::api::AppState {
         sessions: Default::default(),
         operations: Default::default(),
         config: crate::config::Config {
+            volumes: Vec::new(),
             listen_addr: "127.0.0.1:8080".parse().unwrap(),
             database_url: "sqlite::memory:".into(),
             base_domain: "example.test".into(),

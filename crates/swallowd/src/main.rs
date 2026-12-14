@@ -52,14 +52,6 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let caddy = caddy::CaddyClient::new(config.caddy_admin_url.clone());
-    // Make sure Caddy has the base :80/:443 server up front so the first request
-    // to an app's subdomain works even before the first deploy. Best-effort:
-    // Caddy may not be running yet, and deploys re-run this anyway.
-    match caddy.ensure_bootstrap().await {
-        Ok(()) => info!("caddy base server ready"),
-        Err(e) => warn!(error = %e, "could not bootstrap Caddy (is it running?)"),
-    }
-
     // Expose samoswallow's own UI/API by subdomain (no port in the URL). The
     // upstream port is taken from SWALLOW_LISTEN so it always matches where the
     // daemon actually bound. When listening on 0.0.0.0 we dial loopback, since
@@ -71,16 +63,7 @@ async fn main() -> anyhow::Result<()> {
         config.listen_addr.ip().to_string()
     };
     let self_upstream = format!("{dial_ip}:{}", config.listen_addr.port());
-    match caddy.sync_self_route(&self_host, &self_upstream).await {
-        Ok(()) => {
-            info!(host = %self_host, upstream = %self_upstream, "samoswallow reachable via Caddy subdomain")
-        }
-        Err(e) => warn!(error = %e, "could not register samoswallow's own Caddy route"),
-    }
-
-    // Bring deployed apps back after a host reboot: restart surviving
-    // containers, clean up vanished ones, and re-apply Caddy routes (Caddy comes
-    // up with an empty config). Best-effort — the daemon serves regardless.
+    // A cold Docker or Caddy start must not block the panel's HTTP listener.
     let operations = operations::Operations::default();
     let reconciler = deploy::Deployer {
         operations: operations.clone(),
@@ -89,19 +72,75 @@ async fn main() -> anyhow::Result<()> {
         caddy: caddy.clone(),
         config: config.clone(),
     };
-    match reconciler.reconcile().await {
-        Ok(()) => info!("reconciled instances and routes after startup"),
-        Err(e) => warn!(error = %e, "startup reconciliation failed"),
-    }
-
-    if let Err(e) = async {
-        let routes = proxy::list(&db).await?;
-        caddy.replace_manual_routes(&routes).await?;
-        anyhow::Ok(())
-    }
-    .await
-    {
-        warn!(error = %e, "could not restore external Caddy routes");
+    let mounts: Vec<_> = config
+        .volumes
+        .iter()
+        .map(|v| (v.clone(), v.mount_id()))
+        .collect();
+    let startup = reconciler.clone();
+    tokio::spawn(async move {
+        let mut delay = 5;
+        loop {
+            // Attempt all three even when one dependency is not ready yet.
+            let panel = async {
+                startup.caddy.ensure_bootstrap().await?;
+                startup
+                    .caddy
+                    .sync_self_route(&self_host, &self_upstream)
+                    .await
+            }
+            .await;
+            let apps = startup.reconcile().await;
+            let manual = async {
+                let _guard = startup.operations.configuration.lock().await;
+                let routes = proxy::list(&startup.db).await?;
+                startup.caddy.replace_manual_routes(&routes).await?;
+                anyhow::Ok(())
+            }
+            .await;
+            match panel.and(apps).and(manual) {
+                Ok(()) => {
+                    info!("reconciled instances and routes after startup");
+                    break;
+                }
+                Err(error) => {
+                    warn!(%error, delay, "retrying startup recovery");
+                    tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                    delay = (delay * 2).min(300);
+                }
+            }
+        }
+    });
+    for (volume, mut previous) in mounts {
+        let manager = reconciler.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let current = volume.mount_id();
+                if current == previous {
+                    continue;
+                }
+                // A quick unplug/replug can look like Some(old) -> Some(new).
+                // Detach stale binds once, then retry starting on the new disk
+                // without stopping successful instances on every Caddy failure.
+                if previous.is_some() && current.is_some() {
+                    if let Err(error) = manager.reconcile_volume(Some(&volume), true).await {
+                        warn!(mount = %volume.root.display(), %error, "retrying volume detach");
+                        continue;
+                    }
+                    previous = None;
+                }
+                match manager.reconcile_volume(Some(&volume), false).await {
+                    Ok(()) => {
+                        info!(mount = %volume.root.display(), ?current, "data volume changed");
+                        previous = current;
+                    }
+                    Err(error) => {
+                        warn!(mount = %volume.root.display(), %error, "retrying data volume change");
+                    }
+                }
+            }
+        });
     }
 
     // Background sampler: records CPU/memory time-series for running instances.

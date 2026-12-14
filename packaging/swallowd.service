@@ -3,6 +3,7 @@ Description=samoswallow daemon
 After=network-online.target docker.service swallow-caddy.service
 Wants=network-online.target swallow-caddy.service
 Requires=docker.service
+PartOf=docker.service
 
 [Service]
 Type=simple
@@ -15,4 +16,6 @@ StateDirectory=samoswallow
 WorkingDirectory=/var/lib/samoswallow
 
 [Install]
-WantedBy=multi-user.target
+# A failed Docker start cancels our pending job before Restart= can apply.
+# Pull swallowd in again on each subsequent Docker start.
+WantedBy=multi-user.target docker.service

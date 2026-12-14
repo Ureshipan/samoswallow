@@ -45,6 +45,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/apps", get(list_apps).post(create_app))
         .route("/api/apps/{id}", get(get_app).delete(delete_app))
         .route("/api/apps/{id}/settings", post(update_app_settings))
+        .route("/api/apps/{id}/readiness", post(update_readiness))
         .route("/api/apps/{id}/ports", get(list_app_ports))
         .route(
             "/api/apps/{id}/ports/{port}/domain",
@@ -200,6 +201,49 @@ async fn update_app_settings(
     let (data_dir, mount_path) =
         validate_data_mount(body.data_dir.as_deref(), body.mount_path.as_deref())?;
     App::set_data_mount(&state.db, id, data_dir.as_deref(), mount_path.as_deref()).await?;
+    Ok(Json(App::get(&state.db, id).await?))
+}
+
+#[derive(Deserialize)]
+struct ReadinessSettings {
+    timeout_secs: i64,
+    #[serde(default)]
+    path_override: Option<String>,
+}
+
+pub(crate) fn validate_readiness(
+    timeout: i64,
+    path: Option<&str>,
+) -> Result<Option<String>, ApiError> {
+    if !(10..=3600).contains(&timeout) {
+        return Err(ApiError::BadRequest(
+            "readiness timeout must be between 10 and 3600 seconds".into(),
+        ));
+    }
+    let path = path.map(str::trim).filter(|p| !p.is_empty());
+    if let Some(path) = path {
+        if path.len() > 2048
+            || !path.starts_with('/')
+            || path.starts_with("//")
+            || path.chars().any(char::is_control)
+        {
+            return Err(ApiError::BadRequest(
+                "healthcheck path must be an absolute HTTP path".into(),
+            ));
+        }
+    }
+    Ok(path.map(str::to_owned))
+}
+
+async fn update_readiness(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(body): Json<ReadinessSettings>,
+) -> ApiResult<Json<App>> {
+    let path = validate_readiness(body.timeout_secs, body.path_override.as_deref())?;
+    let _guard = state.operations.configuration.lock().await;
+    App::get(&state.db, id).await?;
+    App::set_readiness(&state.db, id, body.timeout_secs, path.as_deref()).await?;
     Ok(Json(App::get(&state.db, id).await?))
 }
 
@@ -502,6 +546,11 @@ async fn restart_instance(
     let inst = Instance::get(&state.db, id).await?;
     let _app_guard = state.operations.app(inst.app_id).await;
     let _configuration_guard = state.operations.configuration.lock().await;
+    let app = App::get(&state.db, inst.app_id).await?;
+    state
+        .config
+        .require_volume(app.data_dir.as_deref())
+        .map_err(ApiError::Internal)?;
     let cid = inst
         .container_id
         .ok_or_else(|| ApiError::BadRequest("instance has no container".into()))?;
@@ -583,6 +632,62 @@ async fn instance_stats(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readiness_validation() {
+        assert_eq!(
+            validate_readiness(180, Some(" /ping ")).unwrap().as_deref(),
+            Some("/ping")
+        );
+        assert_eq!(validate_readiness(10, Some(" ")).unwrap(), None);
+        assert!(validate_readiness(9, Some("/ping")).is_err());
+        assert!(validate_readiness(3601, Some("/ping")).is_err());
+        assert!(validate_readiness(180, Some("https://example.test/")).is_err());
+        assert!(validate_readiness(180, Some("//example.test/")).is_err());
+        assert!(validate_readiness(180, Some("/ping\nextra")).is_err());
+    }
+
+    #[tokio::test]
+    async fn readiness_settings_persist_without_changing_data_mount() {
+        let state = crate::test_support::state("http://127.0.0.1:1", "http://127.0.0.1:2").await;
+        let app = App::create(
+            &state.db,
+            state.owner_id,
+            "navidrome",
+            "repo",
+            "main",
+            "navidrome",
+            Some("/data/music"),
+            Some("/data"),
+        )
+        .await
+        .unwrap();
+        let Json(updated) = update_readiness(
+            State(state.clone()),
+            Path(app.id),
+            Json(ReadinessSettings {
+                timeout_secs: 300,
+                path_override: Some("/ping".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.readiness_timeout_secs, 300);
+        assert_eq!(updated.readiness_path_override.as_deref(), Some("/ping"));
+        assert_eq!(updated.data_dir.as_deref(), Some("/data/music"));
+        assert_eq!(updated.mount_path.as_deref(), Some("/data"));
+        let Json(reset) = update_readiness(
+            State(state),
+            Path(app.id),
+            Json(ReadinessSettings {
+                timeout_secs: 180,
+                path_override: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(reset.readiness_path_override.is_none());
+    }
 
     #[test]
     fn external_port_validation() {

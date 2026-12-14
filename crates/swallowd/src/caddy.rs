@@ -111,6 +111,18 @@ impl CaddyClient {
             proxy["transport"] = json!({"protocol": "http", "tls": {}});
             proxy["headers"] =
                 json!({"request": {"set": {"Host": ["{http.reverse_proxy.upstream.hostport}"]}}});
+        } else if id.starts_with("swallow-route-")
+            && host
+                .split('.')
+                .next()
+                .and_then(|label| label.strip_prefix("samos-"))
+                .is_some_and(|project| {
+                    project.len() == 32 && project.bytes().all(|c| c.is_ascii_hexdigit())
+                })
+        {
+            // Studio's relay can outlive the guest's idle HTTP connection.
+            // A new upstream connection avoids hanging the next request.
+            proxy["transport"] = json!({"protocol": "http", "keep_alive": {"enabled": false}});
         }
         json!({"@id": id, "match": [{"host": [host]}], "handle": [proxy]})
     }
@@ -197,6 +209,23 @@ mod tests {
     use super::*;
     use crate::test_support::CaddyMock;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn only_managed_studio_routes_disable_upstream_keepalive() {
+        let host = "samos-0123456789abcdef0123456789abcdef.example.test";
+        let upstreams = ["127.0.0.1:30123".to_string()];
+        let studio = CaddyClient::app_port_route(7, 8080, host, &upstreams);
+        assert_eq!(
+            studio["handle"][0]["transport"]["keep_alive"]["enabled"],
+            false
+        );
+        for route in [
+            CaddyClient::app_port_route(8, 8080, "samos-other.example.test", &upstreams),
+            CaddyClient::route("swallow-manual-7".into(), host, &upstreams),
+        ] {
+            assert!(route["handle"][0].get("transport").is_none());
+        }
+    }
 
     #[tokio::test]
     async fn atomic_replace_preserves_other_apps_manual_routes_and_config() {

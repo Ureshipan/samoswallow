@@ -1,5 +1,16 @@
 #!/bin/sh
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+if [ "${1:-}" = "docker" ]; then
+    # A cold disk can exceed dockerd's managed containerd startup timeout.
+    # Only errors trigger retries. A clean shutdown must leave the disks idle.
+    export HTTP_PROXY=http://10.0.2.100:3128 HTTPS_PROXY=http://10.0.2.100:3128 NO_PROXY=localhost,127.0.0.1
+    while [ ! -e /run/studio-stopping ]; do
+        dockerd --exec-opt native.cgroupdriver=cgroupfs --storage-driver=overlay2 --log-opt max-size=1m --log-opt max-file=1 && exit 0
+        echo "dockerd exited with status $?, retrying in 10 seconds" >&2
+        sleep 10
+    done
+    exit 0
+fi
 mount -o remount,rw /
 mount -t proc proc /proc 2>/dev/null || true
 mount -t sysfs sysfs /sys 2>/dev/null || true
@@ -21,8 +32,7 @@ mkdir -p /root/.ssh
 if [ -f /usr/local/bin/studio-workload ]; then
     python3 /usr/local/bin/studio-workload mounts || exec /sbin/init
 fi
-export HTTP_PROXY=http://10.0.2.100:3128 HTTPS_PROXY=http://10.0.2.100:3128 NO_PROXY=localhost,127.0.0.1
-dockerd --exec-opt native.cgroupdriver=cgroupfs --storage-driver=overlay2 --log-opt max-size=1m --log-opt max-file=1 > /var/log/docker.log 2>&1 &
+/studio-init docker > /var/log/docker.log 2>&1 &
 if [ -f /usr/local/bin/studio-workload ]; then
     (
         until docker info >/dev/null 2>&1; do sleep 2; done

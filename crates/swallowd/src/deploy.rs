@@ -237,6 +237,24 @@ impl Deployer {
         // Refresh mutable settings after the build; edits made during compilation
         // are picked up here rather than overwritten with the old app snapshot.
         let app = App::get(&self.db, app.id).await?;
+        self.config.require_volume(app.data_dir.as_deref())?;
+        anyhow::ensure!(
+            (10..=3600).contains(&app.readiness_timeout_secs),
+            "invalid readiness timeout"
+        );
+        let mut readiness_manifest = manifest.clone();
+        if let Some(path) = app.readiness_path_override.as_deref() {
+            anyhow::ensure!(
+                manifest
+                    .ports
+                    .first()
+                    .is_some_and(|port| port.protocol == "tcp"),
+                "HTTP readiness requires a primary TCP port"
+            );
+            readiness_manifest.healthcheck = Some(crate::manifest::Healthcheck {
+                path: path.to_owned(),
+            });
+        }
         let port_rows = AppPort::plan(&self.db, &app, &manifest.unique_ports()).await?;
         for row in &port_rows {
             let host = format!("{}.{}", row.domain, self.config.base_domain);
@@ -270,12 +288,12 @@ impl Deployer {
             let container_name = format!("sw-{}-{}", app.id, uuid::Uuid::new_v4().simple());
             let running = self.docker.run_container(image_tag, &container_name, manifest, &mappings, app.data_mount()).await?;
             new_container = Some(running.container_id.clone());
-            self.docker.wait_ready(&running.container_id, manifest, &running.ports, std::time::Duration::from_secs(60)).await?;
-            let host_port = *running.ports.get(&port_rows[0].container_port).context("primary port missing")?;
+            let ready_ports = self.docker.wait_ready(&running.container_id, &readiness_manifest, &running.ports, std::time::Duration::from_secs(app.readiness_timeout_secs as u64)).await?;
+            let host_port = *ready_ports.get(&port_rows[0].container_port).context("primary port missing")?;
             let routes: Vec<_> = port_rows.iter().filter(|p| p.protocol == "tcp").map(|p| {
                 CaddyClient::app_port_route(app.id, p.container_port,
                     &format!("{}.{}", p.domain, self.config.base_domain),
-                    &[format!("127.0.0.1:{}", running.ports[&p.container_port])])
+                    &[format!("127.0.0.1:{}", ready_ports[&p.container_port])])
             }).collect();
             let mut tx = self.db.begin().await?;
             AppPort::replace(&mut tx, app.id, &port_rows).await?;
@@ -283,7 +301,7 @@ impl Deployer {
                 .bind(serde_yaml::to_string(manifest)?).bind(&port_rows[0].domain).bind(app.id).execute(&mut *tx).await?;
             let instance_id = sqlx::query("INSERT INTO instances(app_id,build_id,container_id,host_port,host_ports,status) VALUES (?,?,?,?,?,'running')")
                 .bind(app.id).bind(build_id).bind(&running.container_id).bind(host_port)
-                .bind(serde_json::to_string(&running.ports)?).execute(&mut *tx).await?.last_insert_rowid();
+                .bind(serde_json::to_string(&ready_ports)?).execute(&mut *tx).await?.last_insert_rowid();
             let previous_routes = self.caddy.replace_app_routes(app.id, &routes).await.context("switching Caddy routes")?;
             if let Err(error) = tx.commit().await {
                 // Keep the candidate alive if compensation fails: Caddy may still
@@ -326,17 +344,51 @@ impl Deployer {
     ///
     /// After a host reboot the Docker daemon comes back but our routing and DB
     /// can be out of sync: containers may need (re)starting, some may be gone
-    /// entirely while the DB still marks them `running`, and Caddy starts with
-    /// an empty config so every route must be re-applied. For each app we bring
+    /// entirely while the DB still marks them `running`, and Caddy can resume
+    /// with stale upstreams from a previous boot. For each app we bring
     /// surviving containers back up, mark vanished ones `stopped`, then point
     /// Caddy at whatever ended up running. Best-effort: failures are logged, not
     /// fatal, so the daemon still serves its UI.
     pub async fn reconcile(&self) -> Result<()> {
+        self.reconcile_volume(None, false).await
+    }
+
+    /// Only revisit apps on the affected disk. Keep the requested running
+    /// state in SQLite so an unplug never becomes a permanent user stop.
+    pub async fn reconcile_volume(
+        &self,
+        filter: Option<&crate::config::Volume>,
+        suspend: bool,
+    ) -> Result<()> {
+        let _guard = self.operations.configuration.lock().await;
         let apps = App::list_all(&self.db).await.context("listing apps")?;
+        let mut retry = false;
         for app in apps {
+            if filter.is_some_and(|volume| !volume.contains(app.data_dir.as_deref())) {
+                continue;
+            }
             let instances = Instance::list_running_for_app(&self.db, app.id)
                 .await
                 .context("listing running instances")?;
+            let available = self.config.require_volume(app.data_dir.as_deref()).is_ok();
+            if !available || suspend {
+                for inst in &instances {
+                    if let Some(id) = &inst.container_id {
+                        if let Err(error) = self.docker.stop_if_running(id).await {
+                            warn!(app = %app.name, %error, "could not suspend instance");
+                            retry = true;
+                        }
+                    }
+                }
+                if !available {
+                    warn!(app = %app.name, "waiting for data volume");
+                }
+                if let Err(error) = self.caddy.remove_app_route(app.id).await {
+                    warn!(app = %app.name, %error, "could not withdraw suspended route");
+                    retry = true;
+                }
+                continue;
+            }
 
             // Apps deployed before multi-port support have no `app_ports` rows
             // yet — seed them from the cached manifest so their domains can be
@@ -354,6 +406,10 @@ impl Deployer {
                 }
             }
             let primary_port = port_rows.first().map(|r| r.container_port).unwrap_or(0);
+            let expected: Vec<_> = port_rows
+                .iter()
+                .map(|p| (p.container_port, p.protocol.as_str()))
+                .collect();
 
             let mut upstreams_by_port: std::collections::BTreeMap<i64, Vec<String>> =
                 std::collections::BTreeMap::new();
@@ -374,10 +430,35 @@ impl Deployer {
                     }
                     Err(e) => {
                         warn!(app = %app.name, instance = inst.id, error = %e, "could not reconcile instance");
+                        retry = true;
                         continue;
                     }
                 }
-                for (cport, hport) in inst.port_map(primary_port) {
+                let saved = inst.port_map(primary_port);
+                let ports = if expected.is_empty() {
+                    // Legacy instances with no manifest or port definitions.
+                    saved
+                } else {
+                    let actual = match self.docker.published_ports(&cid, &expected).await {
+                        Ok(ports) => ports,
+                        Err(e) => {
+                            warn!(app = %app.name, instance = inst.id, error = %e, "could not read published ports");
+                            retry = true;
+                            continue;
+                        }
+                    };
+                    if actual != saved || inst.host_port != actual.get(&primary_port).copied() {
+                        sqlx::query("UPDATE instances SET host_port=?, host_ports=? WHERE id=?")
+                            .bind(actual[&primary_port])
+                            .bind(serde_json::to_string(&actual)?)
+                            .bind(inst.id)
+                            .execute(&self.db)
+                            .await?;
+                        info!(app = %app.name, instance = inst.id, "refreshed published ports");
+                    }
+                    actual
+                };
+                for (cport, hport) in ports {
                     upstreams_by_port
                         .entry(cport)
                         .or_default()
@@ -386,6 +467,11 @@ impl Deployer {
             }
 
             if upstreams_by_port.is_empty() {
+                // A stale upstream can now belong to an entirely different app.
+                if let Err(e) = self.caddy.remove_app_route(app.id).await {
+                    warn!(app = %app.name, error = %e, "could not clear stale app routes");
+                    retry = true;
+                }
                 continue;
             }
             if port_rows.is_empty() {
@@ -395,6 +481,7 @@ impl Deployer {
                 let upstreams: Vec<String> = upstreams_by_port.into_values().flatten().collect();
                 if let Err(e) = self.caddy.sync_app_route(app.id, &host, &upstreams).await {
                     warn!(app = %app.name, error = %e, "could not re-apply Caddy route on startup");
+                    retry = true;
                 }
                 continue;
             }
@@ -413,8 +500,10 @@ impl Deployer {
                 .collect();
             if let Err(e) = self.caddy.replace_app_routes(app.id, &routes).await {
                 warn!(app = %app.name, error = %e, "could not restore app routes");
+                retry = true;
             }
         }
+        anyhow::ensure!(!retry, "some instances or routes need another attempt");
         Ok(())
     }
 
@@ -576,6 +665,162 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_disk_suspends_only_its_instances_and_preserves_intent() {
+        let f = fixture(false).await;
+        let volume = crate::config::Volume {
+            root: "/mnt/music".into(),
+            device: "/nonexistent/test-disk".into(),
+        };
+        let mut manager = f.state.deployer();
+        manager.config.volumes.push(volume.clone());
+        assert!(manager
+            .config
+            .require_volume(Some("/mnt/music/lib"))
+            .is_err());
+        assert!(manager
+            .config
+            .require_volume(Some("/mnt/music-backup/lib"))
+            .is_ok());
+        manager
+            .reconcile_volume(Some(&volume), false)
+            .await
+            .unwrap();
+        assert!(f.docker.containers.lock().unwrap()["old"]);
+        App::set_data_mount(&f.state.db, f.app.id, Some("/mnt/music/lib"), Some("/data"))
+            .await
+            .unwrap();
+        manager.reconcile().await.unwrap();
+        assert!(!f.docker.containers.lock().unwrap()["old"]);
+        assert_eq!(
+            Instance::list_running_for_app(&f.state.db, f.app.id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(!f
+            .caddy
+            .config
+            .lock()
+            .unwrap()
+            .to_string()
+            .contains("127.0.0.1:9000"));
+        // Simulate the volume becoming available without touching any real mount.
+        manager.config.volumes.clear();
+        f.docker.creates.lock().unwrap().push(serde_json::json!({
+            "HostConfig": {"PortBindings": {"3000/tcp": []}}
+        }));
+        manager
+            .reconcile_volume(Some(&volume), false)
+            .await
+            .unwrap();
+        assert!(f.docker.containers.lock().unwrap()["old"]);
+        assert!(f
+            .caddy
+            .config
+            .lock()
+            .unwrap()
+            .to_string()
+            .contains(&format!("127.0.0.1:{}", f.docker.port)));
+    }
+
+    #[tokio::test]
+    async fn recovery_after_delayed_caddy_and_rapid_volume_replacement() {
+        let f = fixture(false).await;
+        let manager = f.state.deployer();
+        let volume = crate::config::Volume {
+            root: "/mnt/music".into(),
+            device: "/nonexistent/mock".into(),
+        };
+        App::set_data_mount(&f.state.db, f.app.id, Some("/mnt/music/lib"), Some("/data"))
+            .await
+            .unwrap();
+        f.docker.creates.lock().unwrap().push(serde_json::json!({
+            "HostConfig": {"PortBindings": {"3000/tcp": []}}
+        }));
+        f.caddy.reject.store(true, Ordering::SeqCst);
+        assert!(manager.reconcile().await.is_err());
+        f.caddy.reject.store(false, Ordering::SeqCst);
+        manager.reconcile().await.unwrap();
+        // Detach first, even when the new mount is already visible.
+        manager.reconcile_volume(Some(&volume), true).await.unwrap();
+        assert!(!f.docker.containers.lock().unwrap()["old"]);
+        manager
+            .reconcile_volume(Some(&volume), false)
+            .await
+            .unwrap();
+        assert!(f.docker.containers.lock().unwrap()["old"]);
+        let routes = f.caddy.config.lock().unwrap().to_string();
+        assert_eq!(
+            routes
+                .matches(&format!("127.0.0.1:{}", f.docker.port))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_reconciles_changed_ports_for_stopped_and_running_containers() {
+        for running in [false, true] {
+            let f = fixture(false).await;
+            f.docker
+                .containers
+                .lock()
+                .unwrap()
+                .insert("old".into(), running);
+            f.docker.creates.lock().unwrap().push(serde_json::json!({
+                "HostConfig": {"PortBindings": {"3000/tcp": []}}
+            }));
+            let deployer = f.state.deployer();
+            deployer.reconcile().await.unwrap();
+            deployer.reconcile().await.unwrap();
+            let live = Instance::list_running_for_app(&f.state.db, f.app.id)
+                .await
+                .unwrap();
+            let port = i64::from(f.docker.port);
+            assert_eq!(live.len(), 1);
+            assert_eq!(live[0].host_port, Some(port));
+            assert_eq!(live[0].port_map(3000)[&3000], port);
+            let routes = f.caddy.config.lock().unwrap().to_string();
+            assert_eq!(routes.matches(&format!("127.0.0.1:{port}")).count(), 1);
+            assert!(!routes.contains("127.0.0.1:9000"));
+            let events = f.docker.events.lock().unwrap();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| *e == "POST containers/old/start")
+                    .count(),
+                usize::from(!running)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_does_not_route_to_a_missing_binding_or_revive_stopped_instances() {
+        let f = fixture(false).await;
+        // A missing binding needs a retry, but the stale route must go now.
+        assert!(f.state.deployer().reconcile().await.is_err());
+        assert!(!f
+            .caddy
+            .config
+            .lock()
+            .unwrap()
+            .to_string()
+            .contains("127.0.0.1:9000"));
+        sqlx::query("UPDATE instances SET status='stopped'")
+            .execute(&f.state.db)
+            .await
+            .unwrap();
+        f.docker
+            .containers
+            .lock()
+            .unwrap()
+            .insert("old".into(), false);
+        f.state.deployer().reconcile().await.unwrap();
+        assert!(!f.docker.containers.lock().unwrap()["old"]);
+    }
+
+    #[tokio::test]
     async fn failed_start_readiness_or_routing_keeps_previous_deployment() {
         for fixed in [false, true] {
             for failure in ["start", "readiness", "caddy"] {
@@ -660,6 +905,28 @@ mod tests {
         let config = f.caddy.config.lock().unwrap().to_string();
         assert!(config.contains(&format!("swallow-route-{}-8080", f.app.id)));
         assert!(!config.contains(&format!("swallow-route-{}-3000", f.app.id)));
+    }
+
+    #[tokio::test]
+    async fn readiness_override_is_used_without_rewriting_build_manifest() {
+        let f = fixture(false).await;
+        App::set_readiness(&f.state.db, f.app.id, 20, Some("/health"))
+            .await
+            .unwrap();
+        let manifest = Manifest::parse(
+            "name: app\ndomain: app\nports:\n  - container: 8080\nhealthcheck:\n  path: /missing\n",
+        )
+        .unwrap();
+        f.state
+            .deployer()
+            .run_and_route(&f.app, &manifest, f.build, "new-image")
+            .await
+            .unwrap();
+        let saved = App::get(&f.state.db, f.app.id).await.unwrap();
+        assert_eq!(saved.readiness_timeout_secs, 20);
+        assert_eq!(saved.readiness_path_override.as_deref(), Some("/health"));
+        let saved_manifest = Manifest::parse(saved.manifest.as_deref().unwrap()).unwrap();
+        assert_eq!(saved_manifest.healthcheck.unwrap().path, "/missing");
     }
 
     #[tokio::test]

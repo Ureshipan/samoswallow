@@ -714,7 +714,7 @@ def probe(port, path, timeout=8, read_body=True):
         conn.close()
 
 
-def launch(config, group, meta):
+def launch(config, group, meta, *, resume=False):
     compose(
         config,
         group,
@@ -723,7 +723,7 @@ def launch(config, group, meta):
         "--no-build",
         "--pull",
         "never",
-        "--remove-orphans",
+        "--no-recreate" if resume else "--remove-orphans",
         "--wait",
         "--wait-timeout",
         "90",
@@ -907,6 +907,11 @@ def execute(p):
                     return dict(port, state="ready", revision=rev)
             except (OSError, ValueError):
                 pass
+            # A cold start can outlast the first HTTP probe. Reuse this
+            # revision and its volumes without replacing the rollback snapshot.
+            port = launch(config, group, meta, resume=True)
+            publish(folder, rev, port)
+            return dict(port, state="ready", revision=rev)
         root = volume_root(project, lane)
         backup = folder / "before.tar"
         record_update(marker, old, rev, "snapshot")
