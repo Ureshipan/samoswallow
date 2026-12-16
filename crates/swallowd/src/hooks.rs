@@ -45,23 +45,13 @@ async fn handle(
         }
     }
 
-    let event = headers
-        .get("X-GitHub-Event")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-
-    if event == "ping" {
-        return (StatusCode::OK, "pong");
-    }
-
-    // For GitHub push events, only deploy when the pushed ref matches the
-    // app's tracked branch. Other providers (no event header) just deploy.
-    if event == "push" {
-        if let Some(branch) = push_branch(&body) {
-            if branch != app.default_branch {
-                info!(app = %app.name, %branch, "webhook ignored: other branch");
-                return (StatusCode::OK, "ignored: other branch");
-            }
+    if let Some(event) = headers.get("X-GitHub-Event") {
+        if event == "ping" {
+            return (StatusCode::OK, "pong");
+        }
+        if event != "push" || !updates_branch(&body, &app.default_branch) {
+            info!(app = %app.name, "webhook ignored: no update to tracked branch");
+            return (StatusCode::OK, "ignored: no branch update");
         }
     }
 
@@ -102,9 +92,46 @@ fn signature_valid(secret: &str, headers: &HeaderMap, body: &[u8]) -> bool {
     mac.verify_slice(&provided).is_ok()
 }
 
-/// Extract the branch name from a GitHub push payload's `ref` field.
-fn push_branch(body: &[u8]) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let r = v.get("ref")?.as_str()?;
-    r.strip_prefix("refs/heads/").map(|s| s.to_string())
+/// GitHub also sends push events for tag changes and branch deletions.
+fn updates_branch(body: &[u8], branch: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Push {
+        #[serde(rename = "ref")]
+        reference: String,
+        #[serde(default)]
+        deleted: bool,
+    }
+    let Ok(push) = serde_json::from_slice::<Push>(body) else {
+        return false;
+    };
+    !push.deleted && push.reference.strip_prefix("refs/heads/") == Some(branch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_branch_updates_and_minimal_local_pushes() {
+        assert!(updates_branch(br#"{"ref":"refs/heads/main"}"#, "main"));
+        assert!(updates_branch(
+            br#"{"ref":"refs/heads/site/prod","deleted":false,"forced":true}"#,
+            "site/prod"
+        ));
+    }
+
+    #[test]
+    fn ignores_unrelated_and_invalid_pushes() {
+        for body in [
+            r#"{"ref":"refs/heads/data"}"#,
+            r#"{"ref":"refs/tags/main"}"#,
+            r#"{"ref":"refs/heads/main","deleted":true}"#,
+            r#"{"ref":"refs/heads/main","deleted":"false"}"#,
+            r#"{"ref":null}"#,
+            "{}",
+            "not JSON",
+        ] {
+            assert!(!updates_branch(body.as_bytes(), "main"), "{body}");
+        }
+    }
 }
